@@ -1,6 +1,6 @@
 Name: mmdb-runtime-p13
 Version: 0.1.0
-Release: 0.3.p13%{?dist}
+Release: 0.5.p13%{?dist}
 Summary: MMDB PostgreSQL 18.4 ABI 5 packaging candidate
 License: PostgreSQL AND MIT AND Apache-2.0 AND BSD-3-Clause
 Source0: mmdb-p13-%{version}.tar.gz
@@ -10,7 +10,8 @@ BuildRequires: gcc, glibc-devel, make, binutils, chrpath, openssl-devel
 BuildRequires: bison, flex, m4, patch, perl, python3, tar, gzip, bzip2
 BuildRequires: diffutils, findutils, coreutils
 # Go 1.26.4 — отдельный pinned toolchain, проверяется в %build.
-Requires: systemd
+Requires: systemd, python3, openssh-clients, openssl, util-linux, iproute
+Provides: mmdb = %{version}-%{release}
 AutoReqProv: yes
 %global debug_package %{nil}
 # Версионный prefix не должен создавать общесистемные build-id links.
@@ -61,11 +62,22 @@ bash packaging/rpm/stage.sh "$build" "$PWD/.p13-payload" "$mode"
 %install
 install -d "%{buildroot}%{product_prefix}"
 cp -a .p13-payload/. "%{buildroot}%{product_prefix}/"
+install -D -m 0755 packaging/bootstrap/mmdbctl "%{buildroot}/usr/bin/mmdbctl"
+install -D -m 0644 packaging/bootstrap/mmdb.conf "%{buildroot}/etc/mmdb/mmdb.conf"
+install -D -m 0644 packaging/bootstrap/initialize.py "%{buildroot}%{product_prefix}/libexec/initialize.py"
 install -D -m 0644 packaging/systemd/mmdb.service "%{buildroot}/usr/lib/systemd/system/mmdb.service"
 install -D -m 0644 packaging/systemd/mmdb-sysusers.conf "%{buildroot}/usr/lib/sysusers.d/mmdb.conf"
 install -D -m 0640 packaging/systemd/runtime.conf "%{buildroot}/etc/mmdb/runtime.conf"
 
 %post
+# Первый clean install выбирает единственный prefix. При наличии
+# нескольких версий оператор сохраняет прежний выбор.
+if [ ! -e /etc/mmdb/active ] && [ ! -L /etc/mmdb/active ] && [ ! -e /etc/mmdb/config.json ]; then
+    set -- /opt/mmdb-p13/*/bin/mmdbctl
+    if [ "$#" -eq 1 ] && [ -x "$1" ] && [ "$1" = "%{product_prefix}/bin/mmdbctl" ]; then
+        ln -s "%{product_prefix}" /etc/mmdb/active || exit 1
+    fi
+fi
 # systemd-sysusers сохраняет существующую identity. Активный prefix выбирает оператор.
 if [ -x /usr/bin/systemd-sysusers ]; then
     /usr/bin/systemd-sysusers /usr/lib/sysusers.d/mmdb.conf || exit 1
@@ -80,6 +92,9 @@ if [ -d /run/systemd/system ]; then
 fi
 
 %files
+/usr/bin/mmdbctl
+%config(noreplace) /etc/mmdb/mmdb.conf
+%{product_prefix}/libexec
 /usr/lib/systemd/system/mmdb.service
 /usr/lib/sysusers.d/mmdb.conf
 %dir /etc/mmdb

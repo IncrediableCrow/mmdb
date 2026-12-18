@@ -2,6 +2,47 @@
 
 MMDB — экспериментальная распределённая multi-master система на базе PostgreSQL 18.4. Она позволяет выполнять поддерживаемые SQL-транзакции на нескольких независимых участниках кластера, согласовывать их результаты и восстанавливать данные после отказов.
 
+## Quick Start
+
+На трёх новых серверах Oracle Linux 10 необходимы одинаковая версия MMDB,
+взаимная доступность peer TCP 57431 и однозначно разрешаемые IPv4-адреса.
+Администратор запускает init от root с одного из участников. Необходим
+заранее настроенный доверенный SSH-доступ root ко всем трём узлам, включая
+локальный узел, с проверенными host keys и неинтерактивной аутентификацией.
+Для имен DNS SSH проверяет ключ соответствующего имени. Инициализация
+использует SSH только для административных операций, дальнейшая репликация
+работает через mTLS GCS.
+
+На каждом сервере при наличии настроенного репозитория RPM выполните:
+
+```sh
+dnf install mmdb
+systemctl enable --now mmdb
+```
+
+Сервис нового узла ожидает инициализацию. На любом из трёх серверов:
+
+```sh
+mmdbctl init node-1 node-2 node-3 --generate-certs --profile multimaster
+mmdbctl status
+```
+
+`multimaster` явно выбирает конкурентный экспериментальный профиль.
+Обычный init без `--profile` сохраняет последовательный профиль и выключенные
+experimental flags. `--generate-certs` создаёт CA на первом по IPv4 узле,
+закрытые ключи участников создаются локально. Продление generated certificates требует отдельной административной процедуры. При использовании заранее
+подготовленной PKI опустите этот флаг. Повтор той же команды продолжает
+durable bootstrap либо сообщает о завершённой установке.
+
+```sh
+mmdbctl health --json
+mmdbctl nodes --json
+```
+
+Проверки квалификации на независимых физических серверах с systemd и
+сетевым bootstrap ещё открыты. В локальном стенде проверяется тот же
+оркестратор с реальными PostgreSQL и GCS.
+
 ## Назначение и возможности
 
 Система предназначена для исследования согласованной записи в кластере PostgreSQL с независимыми узлами в нескольких ЦОД. Клиенты используют стандартный PostgreSQL wire protocol, Simple Query и Extended Query. Специальный драйвер, обязательные transaction keys и изменения клиентских приложений не требуются.
@@ -103,15 +144,56 @@ MMDB_POSTGRES_VARIANT=p122a P1_PROFILE=p13 python3 scripts/build.py source
 PG_SOURCE_ARCHIVE="$PWD/.build/p122a-p13/postgresql-18.4.tar.bz2" packaging/rpm/build.sh
 cd .build/p13/rpm/artifacts
 sha256sum -c SHA256SUMS
-sudo dnf install ./mmdb-runtime-p13-0.1.0-0.3.p13.el10."$(uname -m)".rpm
+sudo dnf install ./mmdb-runtime-p13-0.1.0-0.5.p13.el10."$(uname -m)".rpm
 rpm -V mmdb-runtime-p13
 ```
 
-Сборка создаёт runtime RPM, matching devel RPM с headers и PGXS, SRPM, manifests и SHA256. Runtime prefix версионный, `/opt/mmdb-p13/0.1.0-0.3.p13.el10`. Проверяйте `postgres-build.json` и `build-provenance.json` перед установкой. ABI extension привязан к server SHA256. Для разработки установите devel RPM той же версии.
+Сборка создаёт runtime RPM, matching devel RPM с headers и PGXS, SRPM, manifests и SHA256. Runtime prefix версионный, `/opt/mmdb-p13/0.1.0-0.5.p13.el10`. Проверяйте `postgres-build.json` и `build-provenance.json` перед установкой. ABI extension привязан к server SHA256. Для разработки установите devel RPM той же версии.
 
-Установка и удаление RPM не выполняют bootstrap и не удаляют пользовательские state directories. Остановите runtime штатным способом перед удалением. Offline upgrade поддерживает проверенную замену совместимой extension при побайтно неизменном server binary и остановке всех runtime. Проверяйте совместимость через `mmdbctl cluster upgrade-offline` с точными старыми и новыми config и SHA256. Rolling upgrade и downgrade после несовместимого изменения persisted state не квалифицированы. RPM устанавливает unified systemd unit и шаблон runtime flags без запуска, enable и выбора активной версии.
+Установка и удаление RPM не выполняют bootstrap и не удаляют пользовательские state directories. Остановите runtime штатным способом перед удалением. Offline upgrade поддерживает проверенную замену совместимой extension при побайтно неизменном server binary и остановке всех runtime. Проверяйте совместимость через `mmdbctl cluster upgrade-offline` с точными старыми и новыми config и SHA256. Rolling upgrade и downgrade после несовместимого изменения persisted state не квалифицированы. RPM устанавливает unified systemd unit, конфигурацию по умолчанию и CLI в PATH. При первой установке единственной версии на чистой системе RPM создаёт ссылку active. Установка последующих версий сохраняет существующий выбор и не запускает сервис.
 
 ## Развёртывание
+
+### Автоматическое начальное развёртывание
+
+Используйте Quick Start. Параметры стандартной установки находятся
+в `/etc/mmdb/mmdb.conf`. Сервисный пользователь `mmdb-preview` хранит
+durable initialization plan, внутренний config и сгенерированные сертификаты
+в закрытом `/var/lib/mmdb/initialization`; PGDATA и GCS находятся в
+`/var/lib/mmdb/state/<member>/`, временные IPC — в `/run/mmdb/ipc`.
+Порты PostgreSQL назначаются от 56431 по member ID. PostgreSQL слушает loopback.
+Для нового кластера init включает существующий automatic S1 fallback
+при необходимости восстановления утраченной PGDATA.
+
+Для инфраструктурной PKI предоставьте читаемые сервисным пользователем
+`/etc/mmdb/pki/ca.crt`, `node.crt`, `node.key` с закрытыми правами на ключ.
+Все сертификаты должны принадлежать одной CA, содержать IP SAN для
+advertised IPv4, EKU clientAuth/serverAuth и URI `urn:mmdb:<cluster>:<member>`,
+где member 1–3 соответствует числовому порядку IPv4. При нескольких адресах
+узла можно задать `advertised_address` в mmdb.conf. `--dry-run` выполняет
+проверку доступности, совместимости и identity без создания кластера.
+`--config` позволяет указать другое расположение defaults для лабораторного
+стенда. Для автоматизации используйте `--json`. `health` проверяет доступность
+локального служебного IPC без Raft barrier. `status` дополнительно проверяет
+согласованное состояние и admission. Код 0 означает доступный health или
+готовый локальный член, 2 — недостаточно readiness evidence либо ожидание
+init, 1 — ошибка конфигурации, IPC или административной операции.
+`nodes` показывает согласованные наблюдения. При отсутствии evidence lag
+возвращается как null. Сетевой доступ для init требует доверия SSH к
+каждому узлу, включая инициатора.
+
+Init резервирует единую identity на всех трёх участниках до bootstrap.
+При прерывании повторите ту же команду с любым порядком тех же адресов.
+Детерминированный координатор и его durable initialization plan должны быть доступны до полного завершения
+bootstrap. При утрате identity существующего участника требуется recovery. Повторный init не создаёт для него новый genesis. Не удаляйте initialization state, частичный PGDATA или ключи для
+устранения ошибки. При конфликте identity операция прекращается. Смена
+профиля существующего кластера требует отдельной процедуры.
+
+Для SQL используйте стандартный psql локально с файлом
+`/var/lib/mmdb/state/client.pgpass` и портом своего member. Выдавайте пароль
+приложениям только после успешной инициализации.
+
+### Низкоуровневая установка и диагностика
 
 На доверенной машине создайте конфигурации и отдельные mTLS credentials для трёх узлов с доступными peer endpoints.
 
@@ -132,19 +214,19 @@ sudo install -d -m 0700 -o mmdb-preview -g mmdb-preview /var/lib/mmdb-preview
 `bootstrap-password`. CA key оставьте на доверенной машине. Генератор выпускает
 тестовые сертификаты сроком 30 дней. В каждом полученном config до bootstrap
 установите `postgres_prefix` в
-`/opt/mmdb-p13/0.1.0-0.3.p13.el10/pg`. Из защищённого staging-каталога
+`/opt/mmdb-p13/0.1.0-0.5.p13.el10/pg`. Из защищённого staging-каталога
 соответствующего узла выполните:
 
 ```sh
 sudo install -m 0640 -o root -g mmdb-preview config.json ca.pem node.pem /etc/mmdb-preview/
 sudo install -m 0600 -o mmdb-preview -g mmdb-preview node.key bootstrap-password /etc/mmdb-preview/
-sudo runuser -u mmdb-preview -- /opt/mmdb-p13/0.1.0-0.3.p13.el10/bin/mmdbctl cluster validate /etc/mmdb-preview/config.json
+sudo runuser -u mmdb-preview -- /opt/mmdb-p13/0.1.0-0.5.p13.el10/bin/mmdbctl cluster validate /etc/mmdb-preview/config.json
 sudo runuser -u mmdb-preview -- sh -c '
   MMDB_BOOTSTRAP_PASSWORD=$(cat /etc/mmdb-preview/bootstrap-password) || exit 1
   export MMDB_BOOTSTRAP_PASSWORD
-  exec /opt/mmdb-p13/0.1.0-0.3.p13.el10/bin/mmdbctl cluster bootstrap /etc/mmdb-preview/config.json
+  exec /opt/mmdb-p13/0.1.0-0.5.p13.el10/bin/mmdbctl cluster bootstrap /etc/mmdb-preview/config.json
 '
-sudo runuser -u mmdb-preview -- /opt/mmdb-p13/0.1.0-0.3.p13.el10/bin/mmdbctl cluster run /etc/mmdb-preview/config.json
+sudo runuser -u mmdb-preview -- /opt/mmdb-p13/0.1.0-0.5.p13.el10/bin/mmdbctl cluster run /etc/mmdb-preview/config.json
 ```
 
 В следующих примерах выполняйте административные команды и psql от имени
@@ -174,7 +256,7 @@ mmdbctl cluster run "$CONFIG"
 
 ```sh
 PGPASSFILE=/var/lib/mmdb-preview/state/client.pgpass \
-  /opt/mmdb-p13/0.1.0-0.3.p13.el10/pg/bin/psql -X -v VERBOSITY=verbose \
+  /opt/mmdb-p13/0.1.0-0.5.p13.el10/pg/bin/psql -X -v VERBOSITY=verbose \
   "host=127.0.0.1 port=56431 dbname=probe user=mmdb_user sslmode=require"
 ```
 
@@ -187,18 +269,18 @@ GCS, PostgreSQL, recovery и maintenance принадлежат runtime MMDB.
 Не запускайте отдельный PostgreSQL service для той же PGDATA.
 
 RPM создаёт служебную учётную запись `mmdb-preview`, если она отсутствует.
-Systemd создаёт частные `/run/mmdb` и `/var/lib/mmdb`. Для новой
-установки можно выбрать `state_dir=/var/lib/mmdb/state` и
+Systemd создаёт частные `/run/mmdb` и `/var/lib/mmdb`. При низкоуровневой
+установке можно выбрать `state_dir=/var/lib/mmdb/state` и
 `ipc_dir=/run/mmdb/ipc` **до bootstrap**. Перед bootstrap подготовьте
 родительские каталоги с владельцем mmdb-preview и mode 0700. Для существующей
 установки сохраняйте прежние пути, UID, config и installation record.
 Изменение только места config.json допустимо при неизменном содержимом.
 
-На остановленном подготовленном узле установите ссылку выбранной версии
+Для низкоуровневого legacy bootstrap на остановленном подготовленном узле установите ссылку выбранной версии
 и её фактическую конфигурацию. Команды выполняет оператор:
 
 ```sh
-sudo ln -s /opt/mmdb-p13/0.1.0-0.3.p13.el10 /etc/mmdb/active
+test -L /etc/mmdb/active || sudo ln -s /opt/mmdb-p13/0.1.0-0.5.p13.el10 /etc/mmdb/active
 sudo install -m 0640 -o root -g mmdb-preview /etc/mmdb-preview/config.json /etc/mmdb/config.json
 sudo systemctl daemon-reload
 sudo systemctl enable mmdb
@@ -210,8 +292,7 @@ sudo journalctl -u mmdb -f
 Первая команда предназначена для первоначального выбора версии.
 При обновлении устанавливайте новые версии side-by-side, проверяйте
 совместимость offline upgrade и меняйте ссылку только по отдельному
-решению после штатной остановки. RPM никогда автоматически не переключает
-ссылку, не выполняет bootstrap и не перезапускает runtime. Не удаляйте
+решению после штатной остановки. RPM сохраняет существующую ссылку, не выполняет bootstrap и не перезапускает runtime. Не удаляйте
 выбранную версию до завершения остановки и выбора совместимой установки.
 
 Серверные opt-in flags задаются в `/etc/mmdb/runtime.conf`. По умолчанию
@@ -294,7 +375,7 @@ sudo python3 packaging/rpm/test-package.py --runtime PATH_TO_RUNTIME_RPM \
 Для проверки unit и lifecycle после подготовки отдельного стенда:
 
 ```sh
-packaging/systemd/verify-unit.sh /opt/mmdb-p13/0.1.0-0.3.p13.el10 .build/unit-verify
+packaging/systemd/verify-unit.sh /opt/mmdb-p13/0.1.0-0.5.p13.el10 .build/unit-verify
 sudo packaging/systemd/native-check.sh
 ```
 

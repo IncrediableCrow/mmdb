@@ -1,12 +1,16 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
 	"os"
+	"os/signal"
+	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"syscall"
 
 	"mmdb/protocol/manifest"
 	"mmdb/src/foundation"
@@ -14,6 +18,45 @@ import (
 )
 
 func main() {
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "operate":
+			path := "/etc/mmdb/mmdb.conf"
+			if len(os.Args) == 3 {
+				path = os.Args[2]
+			} else if len(os.Args) != 2 {
+				fmt.Fprintln(os.Stderr, "operate [CONFIG]")
+				os.Exit(2)
+			}
+			ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			defer cancel()
+			if err := integration.ServeInitializedNode(ctx, path); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				var startup *integration.StartupError
+				if errors.As(err, &startup) {
+					os.Exit(78)
+				}
+				os.Exit(1)
+			}
+			return
+		case "init", "init-agent", "status", "health", "nodes":
+			exe, err := os.Executable()
+			if err == nil {
+				exe, err = filepath.EvalSymlinks(exe)
+			}
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			path := filepath.Join(filepath.Dir(filepath.Dir(exe)), "libexec", "initialize.py")
+			// Exec сохраняет lifecycle управляющей команды и доставку сигналов.
+			if err := syscall.Exec("/usr/bin/python3", append([]string{"python3", path}, os.Args[1:]...), os.Environ()); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			return
+		}
+	}
 	if len(os.Args) == 2 && os.Args[1] == "version" {
 		fmt.Print(manifest.JSON())
 		return

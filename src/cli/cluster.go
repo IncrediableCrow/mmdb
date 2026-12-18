@@ -19,6 +19,14 @@ func clusterCommand(args []string) error {
 	if len(args) < 2 {
 		return errors.New("ожидаются операция и путь config.json")
 	}
+	if args[0] == "service-run" && args[1] == "/etc/mmdb/config.json" {
+		if _, err := os.Stat("/etc/mmdb/mmdb.conf"); err == nil {
+			_ = os.Setenv("MMDB_SERVICE_MANAGED", "1")
+			ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			defer cancel()
+			return integration.ServeInitializedNode(ctx, "/etc/mmdb/mmdb.conf")
+		}
+	}
 	if args[0] == "service-run" {
 		if err := os.Setenv("MMDB_SERVICE_MANAGED", "1"); err != nil {
 			return err
@@ -40,6 +48,14 @@ func clusterCommand(args []string) error {
 	defer cancel()
 	action := args[0]
 	switch action {
+	case "init-check":
+		server, extension, err := integration.CheckBootstrapArtifact(c)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(os.Stdout).Encode(map[string]string{"server": server, "extension": extension})
+	case "installation-check":
+		return integration.CheckBootstrapInstallation(c)
 	case "health", "readiness":
 		if len(args) != 2 {
 			return errors.New("лишние аргументы")

@@ -113,6 +113,19 @@ def main(args):
     prefix_list = list((root/'opt/mmdb-p13').iterdir())
     assert len(prefix_list)==1
     prefix=prefix_list[0]
+    init_config=root/'etc/mmdb/mmdb.conf'
+    init_before=None
+    if init_config.exists():
+        assert any(line.startswith('mmdb = ') for line in package_provides)
+        assert os.access(root/'usr/bin/mmdbctl',os.X_OK)
+        assert (prefix/'libexec/initialize.py').is_file()
+        defaults=json.loads(init_config.read_text())
+        assert defaults['state_root']=='/var/lib/mmdb' and defaults['runtime_root']=='/run/mmdb'
+        assert defaults['peer_port']==57431 and defaults['postgres_port']==56431
+        init_before=init_config.read_bytes()
+        init_stat=init_config.stat()
+    elif any(release in versions[0] for release in ('0.4.p13','0.5.p13')):
+        raise RuntimeError('отсутствует initialization payload')
     started=time.monotonic()
     run([REPO/'packaging/systemd/verify-unit.sh',prefix,work/'unit-verify-root'])
     print(json.dumps(dict(control='S01-installed-unit',seconds=round(time.monotonic()-started,3),status='PASS')),flush=True)
@@ -141,6 +154,16 @@ def main(args):
         cluster_root.mkdir(mode=0o700)
         os.chown(cluster_root,account.pw_uid,account.pw_gid)
         sp.run(['runuser','-u',account.pw_name,'--',sys.executable,'-B',REPO/'packaging/rpm/test-cluster.py','--prefix',prefix,'--work',cluster_root/'lab','--port-base',str(args.port_base),*(['--lifecycle'] if args.lifecycle else [])],check=True)
+    initialization_root=root/'var/lib/mmdb-init-test'
+    if args.initialization:
+        initialization_root.parent.mkdir(parents=True,exist_ok=True)
+        controls=['--direct'] if args.direct_init else []
+        if args.init_interrupt:controls.append('--interrupt')
+        if args.init_recovery:controls.append('--recovery')
+        if args.init_retention:controls.append('--retention')
+        sp.run([sys.executable,'-B',REPO/'packaging/bootstrap/test-initialization.py',
+                '--prefix',prefix,'--work',initialization_root,'--port',str(args.port_base+100),
+                '--initiator','3',*controls],check=True)
     data_root=root/'var/lib/mmdb-p13-test';data_root.mkdir(parents=True,mode=0o700)
     os.chown(data_root,account.pw_uid,account.pw_gid)
     config=root/'etc/mmdb-p13-test';config.mkdir(parents=True)
@@ -160,14 +183,22 @@ def main(args):
         pg('pg_ctl','-D',data,'-w','stop','-m','fast')
     def protected():
         return {'standalone':digest_tree(data_root), 'configuration':digest_tree(config),
-                'cluster':digest_tree(cluster_root) if args.cluster else {}}
+                'cluster':digest_tree(cluster_root) if args.cluster else {},
+                'initialization':digest_tree(initialization_root) if args.initialization else {}}
     before=protected()
     (work/'reinstall-before.json').write_text(json.dumps(before,sort_keys=True))
     operator_config=service_config_before+b'\n# operator fixture\n'
     service_config.write_bytes(operator_config)
+    if init_before is not None:
+        init_operator=json.dumps(dict(json.loads(init_before),advertised_address='192.0.2.1')).encode()
+        init_config.write_bytes(init_operator)
     started=time.monotonic()
     run(rpm+['-i','--replacepkgs','--nodeps','--noscripts',*packages])
     assert service_config.read_bytes()==operator_config, 'переустановка изменила config(noreplace)'
+    if init_before is not None:
+        assert init_config.read_bytes()==init_operator,'переустановка изменила defaults(noreplace)'
+        init_config.write_bytes(init_before)
+        os.utime(init_config,ns=(init_stat.st_atime_ns,init_stat.st_mtime_ns))
     service_config.write_bytes(service_config_before)
     # Возвращаем ровно исходный fixture timestamp после проверки noreplace.
     os.utime(service_config,ns=(service_config_stat.st_atime_ns,service_config_stat.st_mtime_ns))
@@ -187,12 +218,17 @@ def main(args):
     assert before==protected(),'удаление изменило данные'
     assert not prefix.exists(),'prefix не удалён'
     print(json.dumps(dict(control='S29-payload',seconds=round(time.monotonic()-started,3),status='PASS')),flush=True)
-    print(json.dumps(dict(package=names,version=versions[0],install=True,reinstall=True,erase=True,host_dependencies=True,rpmdb_isolated=True,scriptlets_executed=False,sysusers_isolated=True,sysusers_fs=sysusers_fs,diagnostic_fakeowner=args.diagnostic_fakeowner,postgres_data_files=len(before["standalone"]),cluster_files=len(before["cluster"]),preserved_value=17),ensure_ascii=False),flush=True)
+    print(json.dumps(dict(package=names,version=versions[0],install=True,reinstall=True,erase=True,host_dependencies=True,rpmdb_isolated=True,scriptlets_executed=False,sysusers_isolated=True,sysusers_fs=sysusers_fs,diagnostic_fakeowner=args.diagnostic_fakeowner,postgres_data_files=len(before["standalone"]),cluster_files=len(before["cluster"]),initialization_files=len(before["initialization"]),preserved_value=17),ensure_ascii=False),flush=True)
 
 
 if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--runtime',required=True);p.add_argument('--devel',required=True);p.add_argument('--work',required=True);p.add_argument('--diagnostic-fakeowner',action='store_true');p.add_argument('--cluster',action='store_true');p.add_argument('--lifecycle',action='store_true');p.add_argument('--port-base',type=int,default=37500)
+    p.add_argument('--initialization',action='store_true')
+    p.add_argument('--direct-init',action='store_true')
+    p.add_argument('--init-interrupt',action='store_true')
+    p.add_argument('--init-recovery',action='store_true')
+    p.add_argument('--init-retention',action='store_true')
     started=time.monotonic()
     try:
         main(p.parse_args())

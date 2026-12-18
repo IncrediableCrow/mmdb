@@ -1,0 +1,18 @@
+#!/bin/sh
+# Явно выбранная версия имеет приоритет. На чистой системе допустим
+# единственный установленный versioned prefix.
+set -eu
+if [ -L /etc/mmdb/active ] || [ -e /etc/mmdb/active ]; then
+    exec /etc/mmdb/active/bin/mmdbctl "$@"
+fi
+selected=
+for candidate in /opt/mmdb-p13/*/bin/mmdbctl; do
+    [ -x "$candidate" ] || continue
+    if [ -n "$selected" ]; then
+        echo 'Выберите установленную версию через /etc/mmdb/active' >&2
+        exit 78
+    fi
+    selected=$candidate
+done
+[ -n "$selected" ] || { echo 'MMDB runtime не установлен' >&2; exit 78; }
+exec "$selected" "$@"
