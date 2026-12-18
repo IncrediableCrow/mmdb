@@ -103,13 +103,13 @@ MMDB_POSTGRES_VARIANT=p122a P1_PROFILE=p13 python3 scripts/build.py source
 PG_SOURCE_ARCHIVE="$PWD/.build/p122a-p13/postgresql-18.4.tar.bz2" packaging/rpm/build.sh
 cd .build/p13/rpm/artifacts
 sha256sum -c SHA256SUMS
-sudo dnf install ./mmdb-runtime-p13-0.1.0-0.2.p13.el10."$(uname -m)".rpm
+sudo dnf install ./mmdb-runtime-p13-0.1.0-0.3.p13.el10."$(uname -m)".rpm
 rpm -V mmdb-runtime-p13
 ```
 
-Сборка создаёт runtime RPM, matching devel RPM с headers и PGXS, SRPM, manifests и SHA256. Runtime prefix версионный, `/opt/mmdb-p13/0.1.0-0.2.p13.el10`. Проверяйте `postgres-build.json` и `build-provenance.json` перед установкой. ABI extension привязан к server SHA256. Для разработки установите devel RPM той же версии.
+Сборка создаёт runtime RPM, matching devel RPM с headers и PGXS, SRPM, manifests и SHA256. Runtime prefix версионный, `/opt/mmdb-p13/0.1.0-0.3.p13.el10`. Проверяйте `postgres-build.json` и `build-provenance.json` перед установкой. ABI extension привязан к server SHA256. Для разработки установите devel RPM той же версии.
 
-Установка и удаление RPM не выполняют bootstrap и не удаляют пользовательские state directories. Остановите runtime штатным способом перед удалением. Offline upgrade поддерживает проверенную замену совместимой extension при побайтно неизменном server binary и остановке всех runtime. Проверяйте совместимость через `mmdbctl cluster upgrade-offline` с точными старыми и новыми config и SHA256. Rolling upgrade и downgrade после несовместимого изменения persisted state не квалифицированы. Штатные systemd units ещё не поставляются.
+Установка и удаление RPM не выполняют bootstrap и не удаляют пользовательские state directories. Остановите runtime штатным способом перед удалением. Offline upgrade поддерживает проверенную замену совместимой extension при побайтно неизменном server binary и остановке всех runtime. Проверяйте совместимость через `mmdbctl cluster upgrade-offline` с точными старыми и новыми config и SHA256. Rolling upgrade и downgrade после несовместимого изменения persisted state не квалифицированы. RPM устанавливает unified systemd unit и шаблон runtime flags без запуска, enable и выбора активной версии.
 
 ## Развёртывание
 
@@ -132,19 +132,19 @@ sudo install -d -m 0700 -o mmdb-preview -g mmdb-preview /var/lib/mmdb-preview
 `bootstrap-password`. CA key оставьте на доверенной машине. Генератор выпускает
 тестовые сертификаты сроком 30 дней. В каждом полученном config до bootstrap
 установите `postgres_prefix` в
-`/opt/mmdb-p13/0.1.0-0.2.p13.el10/pg`. Из защищённого staging-каталога
+`/opt/mmdb-p13/0.1.0-0.3.p13.el10/pg`. Из защищённого staging-каталога
 соответствующего узла выполните:
 
 ```sh
 sudo install -m 0640 -o root -g mmdb-preview config.json ca.pem node.pem /etc/mmdb-preview/
 sudo install -m 0600 -o mmdb-preview -g mmdb-preview node.key bootstrap-password /etc/mmdb-preview/
-sudo runuser -u mmdb-preview -- /opt/mmdb-p13/0.1.0-0.2.p13.el10/bin/mmdbctl cluster validate /etc/mmdb-preview/config.json
+sudo runuser -u mmdb-preview -- /opt/mmdb-p13/0.1.0-0.3.p13.el10/bin/mmdbctl cluster validate /etc/mmdb-preview/config.json
 sudo runuser -u mmdb-preview -- sh -c '
   MMDB_BOOTSTRAP_PASSWORD=$(cat /etc/mmdb-preview/bootstrap-password) || exit 1
   export MMDB_BOOTSTRAP_PASSWORD
-  exec /opt/mmdb-p13/0.1.0-0.2.p13.el10/bin/mmdbctl cluster bootstrap /etc/mmdb-preview/config.json
+  exec /opt/mmdb-p13/0.1.0-0.3.p13.el10/bin/mmdbctl cluster bootstrap /etc/mmdb-preview/config.json
 '
-sudo runuser -u mmdb-preview -- /opt/mmdb-p13/0.1.0-0.2.p13.el10/bin/mmdbctl cluster run /etc/mmdb-preview/config.json
+sudo runuser -u mmdb-preview -- /opt/mmdb-p13/0.1.0-0.3.p13.el10/bin/mmdbctl cluster run /etc/mmdb-preview/config.json
 ```
 
 В следующих примерах выполняйте административные команды и psql от имени
@@ -174,11 +174,86 @@ mmdbctl cluster run "$CONFIG"
 
 ```sh
 PGPASSFILE=/var/lib/mmdb-preview/state/client.pgpass \
-  /opt/mmdb-p13/0.1.0-0.2.p13.el10/pg/bin/psql -X -v VERBOSITY=verbose \
+  /opt/mmdb-p13/0.1.0-0.3.p13.el10/pg/bin/psql -X -v VERBOSITY=verbose \
   "host=127.0.0.1 port=56431 dbname=probe user=mmdb_user sslmode=require"
 ```
 
 Укажите локальный порт из config. Выполните INSERT на первом voter, UPDATE на втором и DELETE на третьем, проверяя exact пользовательские данные на всех участниках после каждого COMMIT.
+
+## Управление через systemd
+
+Один независимый voter обслуживается одним `mmdb.service`.
+GCS, PostgreSQL, recovery и maintenance принадлежат runtime MMDB.
+Не запускайте отдельный PostgreSQL service для той же PGDATA.
+
+RPM создаёт служебную учётную запись `mmdb-preview`, если она отсутствует.
+Systemd создаёт частные `/run/mmdb` и `/var/lib/mmdb`. Для новой
+установки можно выбрать `state_dir=/var/lib/mmdb/state` и
+`ipc_dir=/run/mmdb/ipc` **до bootstrap**. Перед bootstrap подготовьте
+родительские каталоги с владельцем mmdb-preview и mode 0700. Для существующей
+установки сохраняйте прежние пути, UID, config и installation record.
+Изменение только места config.json допустимо при неизменном содержимом.
+
+На остановленном подготовленном узле установите ссылку выбранной версии
+и её фактическую конфигурацию. Команды выполняет оператор:
+
+```sh
+sudo ln -s /opt/mmdb-p13/0.1.0-0.3.p13.el10 /etc/mmdb/active
+sudo install -m 0640 -o root -g mmdb-preview /etc/mmdb-preview/config.json /etc/mmdb/config.json
+sudo systemctl daemon-reload
+sudo systemctl enable mmdb
+sudo systemctl start mmdb
+sudo systemctl status mmdb
+sudo journalctl -u mmdb -f
+```
+
+Первая команда предназначена для первоначального выбора версии.
+При обновлении устанавливайте новые версии side-by-side, проверяйте
+совместимость offline upgrade и меняйте ссылку только по отдельному
+решению после штатной остановки. RPM никогда автоматически не переключает
+ссылку, не выполняет bootstrap и не перезапускает runtime. Не удаляйте
+выбранную версию до завершения остановки и выбора совместимой установки.
+
+Серверные opt-in flags задаются в `/etc/mmdb/runtime.conf`. По умолчанию
+они выключены. Для уже подготовленного archive перенесите в этот файл
+ровно тот набор flags, с которым работает кластер. Reload не поддерживается.
+
+```sh
+sudo runuser -u mmdb-preview -- /etc/mmdb/active/bin/mmdbctl cluster health /etc/mmdb/config.json
+sudo runuser -u mmdb-preview -- /etc/mmdb/active/bin/mmdbctl cluster readiness /etc/mmdb/config.json
+```
+
+Обе команды возвращают JSON версии 1. `health` сообщает о локальном
+runtime, наблюдаемом PostgreSQL и GCS без Raft barrier; exit 0 означает
+ответ IPC, exit 1 — недоступность или ошибку. `readiness` выполняет
+ограниченную authoritative проверку quorum, exact READY и локального
+наблюдения; exit 0 означает eligibility в момент проверки, 2 — недостаточно
+evidence или admission закрыт, 1 — ошибка IPC/конфигурации. Это наблюдение
+не резервирует execution permission и не гарантирует следующее SQL.
+Каждый запрос ограничен тремя секундами IPC. При занятом локальном worker
+возвращается unknown. `systemctl active` означает состояние процесса.
+
+Плановую остановку отдельного voter выполняйте с действующим agreed
+drain/stop contract (см. следующий раздел), после `stop-execute` выполните
+`sudo systemctl stop mmdb`. Для restart после согласованной остановки
+используйте `sudo systemctl start mmdb` и согласованный `stop-cancel`.
+`systemctl restart mmdb` выполняет process restart; применять его можно
+лишь в допустимом административном окне. При физической аварии
+процесс может потеряться без согласованного разрешения, immutable
+obligations восстанавливаются существующим recovery contract.
+
+Systemd посылает SIGTERM только основному runtime и ждёт graceful shutdown
+до 90 секунд, после чего завершает оставшиеся процессы cgroup. При аварии
+runtime или postmaster применяется Restart=on-failure, пауза 10 секунд,
+не более четырёх запусков в пятиминутном окне. Ошибка preflight
+installation/configuration возвращает 78 и требует вмешательства оператора.
+Потеря quorum сама по себе не перезапускает процесс. После исправления
+постоянной ошибки используйте `systemctl reset-failed mmdb` и
+`systemctl start mmdb`. Не удаляйте PGDATA, GCS state или runtime.lock
+для восстановления. Проверяйте journalctl, свободное место и inode,
+installation binding, quorum и readiness. Сервис не выполняет bootstrap
+вместо утраченного состояния. Exact restart-close остаётся отдельной
+операцией recovery, timeout и исчезновение PID не доказывают closure.
 
 ## Конфигурация и управление
 
@@ -213,8 +288,20 @@ PostgreSQL integration tests требуют непривилегированно
 
 ```sh
 sudo python3 packaging/rpm/test-package.py --runtime PATH_TO_RUNTIME_RPM \
-  --devel PATH_TO_DEVEL_RPM --work "$PWD/.build/rpm-test" --cluster
+  --devel PATH_TO_DEVEL_RPM --work "$PWD/.build/rpm-test" --cluster --lifecycle
 ```
+
+Для проверки unit и lifecycle после подготовки отдельного стенда:
+
+```sh
+packaging/systemd/verify-unit.sh /opt/mmdb-p13/0.1.0-0.3.p13.el10 .build/unit-verify
+sudo packaging/systemd/native-check.sh
+```
+
+Первая команда выполняет статическую проверку в отдельном root.
+Вторая требует полноценного systemd manager и предварительно
+инициализированного независимого voter. Полная native systemd
+qualification выполняется отдельно от прямых process lifecycle tests.
 
 На реальной OL10 build host используйте обычную проверку RPM и filesystem permissions. Тестовые credentials и runtime state остаются вне Git.
 

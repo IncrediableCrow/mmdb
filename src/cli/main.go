@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -9,6 +10,7 @@ import (
 
 	"mmdb/protocol/manifest"
 	"mmdb/src/foundation"
+	"mmdb/src/integration"
 )
 
 func main() {
@@ -19,6 +21,10 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "cluster" {
 		if err := clusterCommand(os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, err)
+			var startup *integration.StartupError
+			if os.Getenv("MMDB_SERVICE_MANAGED") == "1" && errors.As(err, &startup) {
+				os.Exit(78)
+			}
 			os.Exit(1)
 		}
 		return

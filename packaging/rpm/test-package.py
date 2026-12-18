@@ -8,6 +8,9 @@ from pathlib import Path
 import pwd
 import subprocess as sp
 import sys
+import shutil
+import tempfile
+import time
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -41,10 +44,11 @@ def main(args):
     assert versions[0] == versions[1]
     # Проверяем автоматически вычисленные зависимости в фактической OL10
     # среде, отдельно от пустого тестового rpmdb.
+    package_provides={entry for p in packages for entry in run(['rpm','-qp','--provides',p]).splitlines()}
     for p in packages:
         run(['rpm','-K','--nosignature',p])
         for dependency in run(['rpm','-qpR',p]).splitlines():
-            if dependency.startswith('rpmlib(') or dependency.startswith(names[0]):
+            if dependency.startswith('rpmlib(') or dependency in package_provides:
                 continue
             run(['rpm','-q','--whatprovides',dependency])
     rpm = ['rpm','--root',root]
@@ -71,11 +75,47 @@ def main(args):
                     assert target.resolve().is_relative_to(root.resolve())
                     os.chmod(target,int(fields[4],8)&0o7777)
             run(rpm+['-V','--nodeps',n])
-    run(rpm+['-i','--nodeps',*packages])
+    started=time.monotonic()
+    run(rpm+['-i','--nodeps','--noscripts',*packages])
     verify_install('install')
+    print(json.dumps(dict(control='S02-payload',seconds=round(time.monotonic()-started,3),status='PASS')),flush=True)
+    # Изолированный rpmdb не содержит /bin/sh/systemd; проверяем payload и
+    # sysusers в том же root без изменения учётных записей build host.
+    unit=root/'usr/lib/systemd/system/mmdb.service'
+    assert unit.is_file() and 'KillMode=mixed' in unit.read_text()
+    assert (root/'etc/mmdb/runtime.conf').is_file()
+    users=sp.run(['systemd-sysusers','--root='+str(root)],text=True,capture_output=True)
+    (work/'sysusers-root.log').write_text(users.stdout+users.stderr)
+    sysusers_fs='rpm-root'
+    if users.returncode:
+        # Известная граница fakeowner: systemd-sysusers не может опубликовать
+        # временный passwd/group. Проверка повторяется только с теми же
+        # установленными bytes в отдельном маленьком tmpfs root.
+        if not args.diagnostic_fakeowner or 'Failed to flush' not in users.stderr or run(['findmnt','-n','-o','FSTYPE','--target',root])!='fakeowner':
+            raise RuntimeError(users.stderr)
+        with tempfile.TemporaryDirectory(prefix='mmdb-sysusers-',dir='/dev/shm') as temp:
+            account_root=Path(temp)
+            (account_root/'usr/lib/sysusers.d').mkdir(parents=True)
+            (account_root/'etc').mkdir()
+            shutil.copyfile(root/'usr/lib/sysusers.d/mmdb.conf',account_root/'usr/lib/sysusers.d/mmdb.conf')
+            run(['systemd-sysusers','--root='+str(account_root)])
+            before=(account_root/'etc/passwd').read_bytes(),(account_root/'etc/group').read_bytes()
+            assert b'mmdb-preview:' in before[0]
+            run(['systemd-sysusers','--root='+str(account_root)])
+            assert before==((account_root/'etc/passwd').read_bytes(),(account_root/'etc/group').read_bytes())
+            (work/'sysusers-tmpfs.log').write_text('PASS: создание и повтор с неизменной identity\n')
+        sysusers_fs='isolated-tmpfs'
+    else:
+        assert 'mmdb-preview:' in (root/'etc/passwd').read_text()
+    service_config=root/'etc/mmdb/runtime.conf'
+    service_config_before=service_config.read_bytes()
+    service_config_stat=service_config.stat()
     prefix_list = list((root/'opt/mmdb-p13').iterdir())
     assert len(prefix_list)==1
     prefix=prefix_list[0]
+    started=time.monotonic()
+    run([REPO/'packaging/systemd/verify-unit.sh',prefix,work/'unit-verify-root'])
+    print(json.dumps(dict(control='S01-installed-unit',seconds=round(time.monotonic()-started,3),status='PASS')),flush=True)
     stamp=json.loads((prefix/'postgres-build.json').read_text())
     assert stamp['patch']['hook_abi']==5 and stamp['patch']['patch_set']=='p122a-core-1'
     for name in ('postgres','mmdbctl'):
@@ -100,7 +140,7 @@ def main(args):
     if args.cluster:
         cluster_root.mkdir(mode=0o700)
         os.chown(cluster_root,account.pw_uid,account.pw_gid)
-        sp.run(['runuser','-u',account.pw_name,'--',sys.executable,'-B',REPO/'packaging/rpm/test-cluster.py','--prefix',prefix,'--work',cluster_root/'lab','--port-base',str(args.port_base)],check=True)
+        sp.run(['runuser','-u',account.pw_name,'--',sys.executable,'-B',REPO/'packaging/rpm/test-cluster.py','--prefix',prefix,'--work',cluster_root/'lab','--port-base',str(args.port_base),*(['--lifecycle'] if args.lifecycle else [])],check=True)
     data_root=root/'var/lib/mmdb-p13-test';data_root.mkdir(parents=True,mode=0o700)
     os.chown(data_root,account.pw_uid,account.pw_gid)
     config=root/'etc/mmdb-p13-test';config.mkdir(parents=True)
@@ -122,22 +162,39 @@ def main(args):
         return {'standalone':digest_tree(data_root), 'configuration':digest_tree(config),
                 'cluster':digest_tree(cluster_root) if args.cluster else {}}
     before=protected()
-    run(rpm+['-i','--replacepkgs','--nodeps',*packages])
+    (work/'reinstall-before.json').write_text(json.dumps(before,sort_keys=True))
+    operator_config=service_config_before+b'\n# operator fixture\n'
+    service_config.write_bytes(operator_config)
+    started=time.monotonic()
+    run(rpm+['-i','--replacepkgs','--nodeps','--noscripts',*packages])
+    assert service_config.read_bytes()==operator_config, 'переустановка изменила config(noreplace)'
+    service_config.write_bytes(service_config_before)
+    # Возвращаем ровно исходный fixture timestamp после проверки noreplace.
+    os.utime(service_config,ns=(service_config_stat.st_atime_ns,service_config_stat.st_mtime_ns))
     verify_install('reinstall')
     assert before==protected(),'повторная установка изменила данные'
+    assert service_config.read_bytes()==service_config_before
+    print(json.dumps(dict(control='S27-payload',seconds=round(time.monotonic()-started,3),status='PASS')),flush=True)
     try:
         start()
         assert pg('psql','-XAt','-v','ON_ERROR_STOP=1','-h',data_root,'-d','postgres','-c','SELECT id FROM preserved')=='17'
     finally:
         pg('pg_ctl','-D',data,'-w','stop','-m','fast')
     before=protected()
-    run(rpm+['-e','--nodeps',*reversed(names)])
+    (work/'erase-before.json').write_text(json.dumps(before,sort_keys=True))
+    started=time.monotonic()
+    run(rpm+['-e','--nodeps','--noscripts',*reversed(names)])
     assert before==protected(),'удаление изменило данные'
     assert not prefix.exists(),'prefix не удалён'
-    print(json.dumps(dict(package=names,version=versions[0],install=True,reinstall=True,erase=True,host_dependencies=True,rpmdb_isolated=True,diagnostic_fakeowner=args.diagnostic_fakeowner,postgres_data_files=len(before["standalone"]),cluster_files=len(before["cluster"]),preserved_value=17),ensure_ascii=False),flush=True)
+    print(json.dumps(dict(control='S29-payload',seconds=round(time.monotonic()-started,3),status='PASS')),flush=True)
+    print(json.dumps(dict(package=names,version=versions[0],install=True,reinstall=True,erase=True,host_dependencies=True,rpmdb_isolated=True,scriptlets_executed=False,sysusers_isolated=True,sysusers_fs=sysusers_fs,diagnostic_fakeowner=args.diagnostic_fakeowner,postgres_data_files=len(before["standalone"]),cluster_files=len(before["cluster"]),preserved_value=17),ensure_ascii=False),flush=True)
 
 
 if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--runtime',required=True);p.add_argument('--devel',required=True);p.add_argument('--work',required=True);p.add_argument('--diagnostic-fakeowner',action='store_true');p.add_argument('--cluster',action='store_true');p.add_argument('--port-base',type=int,default=37500)
-    main(p.parse_args())
+    p.add_argument('--runtime',required=True);p.add_argument('--devel',required=True);p.add_argument('--work',required=True);p.add_argument('--diagnostic-fakeowner',action='store_true');p.add_argument('--cluster',action='store_true');p.add_argument('--lifecycle',action='store_true');p.add_argument('--port-base',type=int,default=37500)
+    started=time.monotonic()
+    try:
+        main(p.parse_args())
+    finally:
+        print(json.dumps(dict(package_total_seconds=round(time.monotonic()-started,3))),flush=True)

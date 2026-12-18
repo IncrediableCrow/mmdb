@@ -1,0 +1,29 @@
+[Unit]
+Description=MMDB PostgreSQL multi-master runtime
+Wants=network-online.target
+After=network-online.target local-fs.target
+StartLimitIntervalSec=300
+StartLimitBurst=4
+
+[Service]
+Type=exec
+User=mmdb-preview
+Group=mmdb-preview
+EnvironmentFile=-/etc/mmdb/runtime.conf
+ExecStart=/etc/mmdb/active/bin/mmdbctl cluster service-run /etc/mmdb/config.json
+Restart=on-failure
+RestartPreventExitStatus=78
+RestartSec=10s
+TimeoutStartSec=30s
+TimeoutStopSec=90s
+KillMode=mixed
+KillSignal=SIGTERM
+SendSIGKILL=yes
+RuntimeDirectory=mmdb
+RuntimeDirectoryMode=0700
+StateDirectory=mmdb
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/mmdb
+
+[Install]
+WantedBy=multi-user.target

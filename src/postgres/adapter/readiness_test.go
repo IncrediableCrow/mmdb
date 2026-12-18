@@ -67,3 +67,28 @@ func TestAdvanceReadinessRequiresExactPredecessor(t *testing.T) {
 		t.Fatal("восстановлен guard после отзыва readiness")
 	}
 }
+
+func TestObserveReadyMatchesExactGuard(t *testing.T) {
+	dir := t.TempDir()
+	e := ReadinessEvidence{Generation: "generation", Recovery: 1, Watermark: 2, Epoch: 1, Member: 1, PostmasterStart: 123}
+	if ObserveReady(dir, e) {
+		t.Fatal("missing guard")
+	}
+	if err := PublishReadiness(dir, e); err != nil {
+		t.Fatal(err)
+	}
+	if !ObserveReady(dir, e) {
+		t.Fatal("exact guard missing")
+	}
+	stale := e
+	stale.PostmasterStart++
+	if ObserveReady(dir, stale) {
+		t.Fatal("stale postmaster accepted")
+	}
+	if err := PublishRecoveryEvidence(dir, e); err != nil {
+		t.Fatal(err)
+	}
+	if ObserveReady(dir, e) {
+		t.Fatal("recovery evidence accepted as READY")
+	}
+}

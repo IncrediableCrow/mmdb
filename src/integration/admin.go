@@ -359,6 +359,8 @@ func (r *cluster) serve() error {
 		switch op.Action {
 		case "status":
 			result = r.status(ctx)
+		case "health", "readiness":
+			result = r.serviceHealth(ctx, op.Action == "readiness")
 		case "retention-start", "retention-prune":
 			result, err = r.startRetirement(ctx, op)
 		case "checkpoint-history":
@@ -425,23 +427,24 @@ func (r *cluster) serve() error {
 			return context.WithValue(ctx, adminPeerKey{}, ok && adapter.PeerUIDMatches(unix, uint32(os.Geteuid())))
 		},
 	}
-	shutdown := make(chan struct{})
+	shutdown := make(chan error, 1)
 	go func() {
-		defer close(shutdown)
 		<-r.ctx.Done()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if err := s.Shutdown(ctx); err != nil {
-			_ = s.Close()
+		err := s.Shutdown(ctx)
+		if err != nil {
+			err = errors.Join(err, s.Close())
 		}
+		shutdown <- err
 	}()
 	err = s.Serve(l)
 	r.stop()
-	<-shutdown
+	shutdownErr := <-shutdown
 	if errors.Is(err, http.ErrServerClosed) {
-		return nil
+		err = nil
 	}
-	return err
+	return errors.Join(err, shutdownErr)
 }
 
 // Для S1 v3 длительность локальной операции зависит от размера user data.

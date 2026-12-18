@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -18,14 +19,35 @@ func clusterCommand(args []string) error {
 	if len(args) < 2 {
 		return errors.New("ожидаются операция и путь config.json")
 	}
+	if args[0] == "service-run" {
+		if err := os.Setenv("MMDB_SERVICE_MANAGED", "1"); err != nil {
+			return err
+		}
+		args[0] = "run"
+	}
 	c, err := integration.ReadConfig(args[1])
 	if err != nil {
+		if args[0] == "health" || args[0] == "readiness" {
+			_ = json.NewEncoder(os.Stdout).Encode(integration.HealthReport{Version: 1, Check: args[0], Reason: "invalid_configuration"})
+			os.Exit(1)
+		}
+		if args[0] == "run" && os.Getenv("MMDB_SERVICE_MANAGED") == "1" {
+			return &integration.StartupError{Cause: err}
+		}
 		return err
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	action := args[0]
 	switch action {
+	case "health", "readiness":
+		if len(args) != 2 {
+			return errors.New("лишние аргументы")
+		}
+		if code := integration.CheckServiceHealth(ctx, c, action, os.Stdout); code != 0 {
+			os.Exit(code)
+		}
+		return nil
 	case "upgrade-offline":
 		if len(args) != 7 {
 			return errors.New("ожидаются новый config и четыре SHA-256 прежнего и нового артефактов")

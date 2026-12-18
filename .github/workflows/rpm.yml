@@ -43,7 +43,7 @@ jobs:
           a=.build/p13/rpm/artifacts
           runtime=$(find "$a" -name 'mmdb-runtime-p13-0.1.0*.rpm' ! -name '*.src.rpm')
           devel=$(find "$a" -name 'mmdb-runtime-p13-devel-*.rpm')
-          sudo env TMPDIR="$PWD/.build/tmp" python3 -B packaging/rpm/test-package.py --runtime "$runtime" --devel "$devel" --work "$PWD/.build/p13/rpm-test" --cluster 2>&1 | tee .build/p13/package-test.log
+          sudo env TMPDIR="$PWD/.build/tmp" python3 -B packaging/rpm/test-package.py --runtime "$runtime" --devel "$devel" --work "$PWD/.build/p13/rpm-test" --cluster --lifecycle 2>&1 | tee .build/p13/package-test.log
       - name: Регрессии применимого Go пути
         run: |
           export TMPDIR="$PWD/.build/tmp" GOCACHE="$PWD/.build/go-cache" GOMODCACHE="$PWD/.build/gomod"

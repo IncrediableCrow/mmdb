@@ -44,6 +44,7 @@ type memberRuntime struct {
 	freshness               atomic.Pointer[runtimeFreshness]
 	pgStopped               atomic.Bool
 	pgOnline                atomic.Bool
+	pgOwned                 bool // runtime отвечает за остановку PostgreSQL после успешной привязки
 	retentionAdmissionHeld  atomic.Uint32
 	retentionPreparationEnd atomic.Pointer[time.Time]
 	autoRestore             bool
@@ -63,6 +64,8 @@ type memberRuntime struct {
 }
 
 type cluster struct {
+	managed            bool
+	failure            atomic.Pointer[error]
 	executionTrial     bool
 	exactReadAuthority bool
 	runtimeIncarnation string
@@ -370,7 +373,7 @@ func localSocket(path string) (*net.UnixListener, error) {
 	return net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
 }
 
-func (r *cluster) startPostgres(ctx context.Context, m *memberRuntime) error {
+func (r *cluster) startPostgres(ctx context.Context, m *memberRuntime) (result error) {
 	if m.db != nil {
 		return nil
 	}
@@ -388,12 +391,16 @@ func (r *cluster) startPostgres(ctx context.Context, m *memberRuntime) error {
 				defer stop()
 				if err := r.c.stopPG(wait, m.spec); err != nil {
 					r.log.Error("postgres_stop", "member", m.spec.ID, "error", err)
+					result = errors.Join(result, err)
+				} else {
+					m.pgOwned = false
 				}
 			}
 		}
 	}()
 	if _, err := r.c.pg(ctx, "pg_ctl", "-D", cfg.PGData, "status"); err != nil {
 		started = true
+		m.pgOwned = true
 		if err := r.c.startPG(ctx, m.spec, true); err != nil {
 			return err
 		}
@@ -403,6 +410,7 @@ func (r *cluster) startPostgres(ctx context.Context, m *memberRuntime) error {
 			return errors.New("работающий PostgreSQL несовместим с локальной установкой")
 		}
 	}
+	m.pgOwned = true
 	query := url.Values{"host": {cfg.SocketDir}, "port": {strconv.Itoa(int(cfg.Port))}, "sslmode": {"disable"}, "connect_timeout": {"2"}}
 	dsn := url.URL{Scheme: "postgres", User: url.User(cfg.User), Path: "/" + cfg.Database, RawQuery: query.Encode()}
 	db, err := sql.Open("postgres", dsn.String())
@@ -503,16 +511,23 @@ func (r *cluster) stopPostgres(ctx context.Context, m *memberRuntime) error {
 	err := r.c.stopPG(ctx, m.spec)
 	if err == nil {
 		m.pgStopped.Store(true)
+		m.pgOwned = false
 	}
 	return err
 }
 
-func Run(ctx context.Context, c Config) error {
+func Run(ctx context.Context, c Config) (result error) {
+	managed := os.Getenv("MMDB_SERVICE_MANAGED") == "1"
+	if managed {
+		if err := validateManagedConfig(c); err != nil {
+			return &StartupError{err}
+		}
+	}
 	if os.Geteuid() == 0 {
 		return errors.New("P10 запускается непривилегированным владельцем")
 	}
 	if err := c.Validate(); err != nil {
-		return err
+		return &StartupError{err}
 	}
 	lock, err := c.lockOfflineRuntime()
 	if err != nil {
@@ -521,15 +536,15 @@ func Run(ctx context.Context, c Config) error {
 	defer lock.Close()
 	installed, err := c.installed()
 	if err != nil {
-		return err
+		return &StartupError{err}
 	}
 	stamp, err := c.postgresStamp()
 	if err != nil {
-		return err
+		return &StartupError{err}
 	}
 	execution, err := c.executionProfile(stamp)
 	if err != nil {
-		return err
+		return &StartupError{err}
 	}
 	if installed.Version != 0 {
 		// После interruption наблюдаемый rename ещё мог не пройти fsync.
@@ -548,7 +563,7 @@ func Run(ctx context.Context, c Config) error {
 	ctx, stop := context.WithCancel(ctx)
 	level := slog.LevelInfo
 	_ = level.UnmarshalText([]byte(c.LogLevel))
-	r := &cluster{executionTrial: execution, exactReadAuthority: stamp.Patch.ABI == 5, runtimeIncarnation: rand.Text(), ctx: ctx, stop: stop, c: c, init: installed, network: make(chan packet, 512), log: slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: level}))}
+	r := &cluster{managed: managed, executionTrial: execution, exactReadAuthority: stamp.Patch.ABI == 5, runtimeIncarnation: rand.Text(), ctx: ctx, stop: stop, c: c, init: installed, network: make(chan packet, 512), log: slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: level}))}
 	for _, spec := range c.peers() {
 		r.members = append(r.members, &memberRuntime{spec: spec})
 	}
@@ -571,13 +586,15 @@ func Run(ctx context.Context, c Config) error {
 		for _, m := range r.members {
 			m.mu.Lock()
 			wait, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-			if m.db != nil {
+			if m.pgOwned || m.db != nil {
 				if err := r.stopPostgres(wait, m); err != nil {
 					r.log.Error("postgres_stop", "member", m.spec.ID, "error", err)
+					result = errors.Join(result, err)
 				}
 			}
 			if err := r.stopGCS(wait, m); err != nil {
 				r.log.Error("gcs_stop", "member", m.spec.ID, "error", err)
+				result = errors.Join(result, err)
 			}
 			cancel()
 			m.mu.Unlock()
@@ -590,6 +607,9 @@ func Run(ctx context.Context, c Config) error {
 		if err := r.startGCS(m); err != nil {
 			m.archiveStartupRetry = foundation.Classify(err) == foundation.TemporaryUnavailable
 			r.log.Error("gcs_start", "member", m.spec.ID, "error", err)
+			if managed && !m.archiveStartupRetry {
+				return err
+			}
 		}
 	}
 	r.wg.Go(r.pump)
@@ -623,6 +643,9 @@ func Run(ctx context.Context, c Config) error {
 		cancel()
 		if err != nil {
 			r.log.Error("postgres_start", "member", m.spec.ID, "error", err)
+			if managed && ctx.Err() == nil {
+				return err
+			}
 		}
 	}
 	for _, m := range r.members {
@@ -633,5 +656,9 @@ func Run(ctx context.Context, c Config) error {
 			r.wg.Go(func() { r.automaticRetention(m) })
 		}
 	}
-	return r.serve()
+	result = r.serve()
+	if failure := r.failure.Load(); failure != nil {
+		result = errors.Join(result, *failure)
+	}
+	return result
 }

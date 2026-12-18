@@ -57,6 +57,9 @@ func (r *cluster) work(m *memberRuntime) {
 				m.nextStart = time.Now().Add(time.Second)
 				if err := r.startPostgres(ctx, m); err != nil {
 					m.last.LastError = err.Error()
+					if r.managed && r.ctx.Err() == nil {
+						r.failRuntime(err)
+					}
 				}
 			} else {
 				r.advance(ctx, m)
@@ -81,6 +84,7 @@ func (r *cluster) advance(ctx context.Context, m *memberRuntime) {
 	if err := m.db.QueryRowContext(ctx, "SELECT pg_catalog.pg_postmaster_start_time()").Scan(&start); err != nil {
 		m.pgOnline.Store(false)
 		m.last.Phase, m.last.PostgreSQLOnline, m.last.LastError = recovery.NotReady, false, "postgres.connection"
+		r.observePostgresFailure(ctx, m)
 		return
 	}
 	if !start.Equal(m.start) {

@@ -489,3 +489,33 @@ func (s *Service) readApplyDecision(ctx context.Context, cluster protocol.Cluste
 		}
 	}
 }
+
+// ObserveAdmissionAvailability проверяет текущую применённую границу после
+// предыдущего authoritative status. Не выдаёт permission и не делает barrier.
+func (s *Service) ObserveAdmissionAvailability(ctx context.Context, origin Origin, runtime, floor uint64, execution bool) (string, error) {
+	return call(s, ctx, false, func(l *loop) (string, error) {
+		t := l.transactions
+		id := l.membership.identity(s.config.Identity)
+		if t.floor != floor || !validOrigin(id, origin) || t.deliveryBlocks(origin.Member) {
+			return "stale_authority", nil
+		}
+		if runtime != 0 {
+			slot := t.atomicRetries[origin.Member]
+			if slot.Owner != origin || slot.Runtime != runtime {
+				return "stale_runtime", nil
+			}
+		}
+		if execution {
+			if runtime == 0 || !t.executionEligible(id, origin) {
+				return "execution_unavailable", nil
+			}
+			for _, slot := range t.executionPermissions[origin.Member] {
+				if slot.Number == 0 || slot.Closed != 0 {
+					return "", nil
+				}
+			}
+			return "execution_occupied", nil
+		}
+		return t.admissionRejection(id, origin), nil
+	})
+}

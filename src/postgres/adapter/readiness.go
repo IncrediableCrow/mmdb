@@ -103,3 +103,26 @@ func writeReadiness(pgdata, record, expected string) error {
 	}
 	return file.Sync()
 }
+
+// ObserveReady проверяет точную локальную запись без изменения inode
+// и без ожидания занятого guard. Результат годится только для диагностики.
+func ObserveReady(pgdata string, e ReadinessEvidence) bool {
+	fd, err := syscall.Open(filepath.Join(pgdata, "mmdb-readiness"), syscall.O_RDONLY|syscall.O_CLOEXEC|
+		syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return false
+	}
+	file := os.NewFile(uintptr(fd), "mmdb-readiness")
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 ||
+		info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
+		return false
+	}
+	if syscall.Flock(fd, syscall.LOCK_SH|syscall.LOCK_NB) != nil {
+		return false
+	}
+	raw, err := io.ReadAll(io.LimitReader(file, 233))
+	want := fmt.Sprintf("P5/1 %s %d %d %d %d %d\n", e.Generation, e.Recovery, e.Watermark, e.Epoch, e.Member, e.PostmasterStart)
+	return err == nil && string(raw) == want
+}
