@@ -1,6 +1,6 @@
 Name: mmdb-runtime-p13
 Version: 0.1.0
-Release: 0.5.p13%{?dist}
+Release: 0.6.p13%{?dist}
 Summary: MMDB PostgreSQL 18.4 ABI 5 packaging candidate
 License: PostgreSQL AND MIT AND Apache-2.0 AND BSD-3-Clause
 Source0: mmdb-p13-%{version}.tar.gz
@@ -10,7 +10,7 @@ BuildRequires: gcc, glibc-devel, make, binutils, chrpath, openssl-devel
 BuildRequires: bison, flex, m4, patch, perl, python3, tar, gzip, bzip2
 BuildRequires: diffutils, findutils, coreutils
 # Go 1.26.4 — отдельный pinned toolchain, проверяется в %build.
-Requires: systemd, python3, openssh-clients, openssl, util-linux, iproute
+Requires: systemd, python3, openssl, util-linux, iproute
 Provides: mmdb = %{version}-%{release}
 AutoReqProv: yes
 %global debug_package %{nil}
@@ -64,6 +64,7 @@ install -d "%{buildroot}%{product_prefix}"
 cp -a .p13-payload/. "%{buildroot}%{product_prefix}/"
 install -D -m 0755 packaging/bootstrap/mmdbctl "%{buildroot}/usr/bin/mmdbctl"
 install -D -m 0644 packaging/bootstrap/mmdb.conf "%{buildroot}/etc/mmdb/mmdb.conf"
+install -D -m 0644 packaging/bootstrap/membership.py "%{buildroot}%{product_prefix}/libexec/membership.py"
 install -D -m 0644 packaging/bootstrap/initialize.py "%{buildroot}%{product_prefix}/libexec/initialize.py"
 install -D -m 0644 packaging/systemd/mmdb.service "%{buildroot}/usr/lib/systemd/system/mmdb.service"
 install -D -m 0644 packaging/systemd/mmdb-sysusers.conf "%{buildroot}/usr/lib/sysusers.d/mmdb.conf"

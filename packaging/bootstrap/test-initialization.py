@@ -5,6 +5,8 @@ import importlib.util
 import base64
 import hashlib
 import struct
+import socket
+import ssl
 import sys
 import uuid
 from types import SimpleNamespace
@@ -22,16 +24,38 @@ def main():
     parser.add_argument("--work", type=Path, required=True)
     parser.add_argument("--port", type=int, default=59100)
     parser.add_argument("--profile", default="multimaster")
+    parser.add_argument("--fqdn-suffix", help="DNS suffix, реально разрешающий IP каждого fixture узла")
     parser.add_argument("--initiator",type=int,choices=(1,2,3),default=1)
+    parser.add_argument("--no-ssh-path", action="store_true", help="Изолированный PATH без SSH executables для native fixture")
+    parser.add_argument("--native", action="store_true", help="Реальный native mTLS, предоставленная PKI, без SSH")
     parser.add_argument("--direct", action="store_true", help="Отдельные реальные agent processes без сетевого SSH")
     parser.add_argument("--interrupt", action="store_true", help="Потеря ответа bootstrap и archive-retire через тестовый транспорт")
     parser.add_argument("--existing-certs", action="store_true", help="Предварительно предоставленная infrastructure PKI")
+    parser.add_argument("--replacement", action="store_true", help="Native replacement с заранее выданной identity")
+    parser.add_argument("--replacement-unavailable", action="store_true", help="Потеря PGDATA и GCS старого voter в отдельном fixture")
+    parser.add_argument("--replacement-interrupt", action="store_true", help="Restart surviving voters при действующем replacement lease")
     parser.add_argument("--recovery", action="store_true", help="Потеря PGDATA после инициализации в отдельном fixture")
     parser.add_argument("--retention", action="store_true", help="Ограниченный ordinary workload до automatic retention")
     args = parser.parse_args()
+    if args.replacement_unavailable or args.replacement_interrupt:
+        assert args.replacement, "fault control требует replacement"
+    if args.native:
+        assert not args.direct and args.existing_certs, "native fixture требует supplied PKI"
     prefix = args.prefix.resolve()
     root = args.work.resolve()
     root.mkdir(mode=0o755)
+    if args.no_ssh_path:
+        assert args.native
+        tools = root / "native-path"
+        tools.mkdir(mode=0o755)
+        for name in ("openssl", "ip", "runuser", "ps", "readlink", "id", "sh", "bash", "env", "cat", "stat", "cp", "mkdir", "chmod", "rm", "ls", "basename", "dirname"):
+            target = shutil.which(name)
+            if target:
+                (tools/name).symlink_to(target)
+        os.environ["PATH"] = str(tools)
+        assert not any(shutil.which(name) for name in ("ssh","sshd","scp","sftp","ssh-keygen"))
+        assert sp.run(["runuser","-u","nobody","--","sh","-c","command -v ssh"],capture_output=True).returncode != 0
+        print("T01/T02 diagnostic PATH без SSH executables",flush=True)
     ctl = prefix / "bin/mmdbctl"
     user = "nobody"
     nodes = [f"127.0.0.{i}" for i in (11, 12, 13)]
@@ -41,15 +65,17 @@ def main():
     private = root / "ssh"
     private.mkdir(mode=0o700)
     key = private / "operator"
-    sp.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key], check=True)
-    os.chmod(key, 0o600)
+    if not args.native:
+        sp.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key], check=True)
+        os.chmod(key, 0o600)
     known = private / "known_hosts"
     sshconf = private / "ssh_config"
     conf = []
     workers = []
     configs = []
     processes = []
-    Path("/run/sshd").mkdir(exist_ok=True)
+    if not args.native:
+        Path("/run/sshd").mkdir(exist_ok=True)
     # IPC и bootstrap flock размещаются на локальной FS, как в systemd.
     runtime = Path(tempfile.mkdtemp(prefix="mmdb-init-test-", dir="/run"))
     os.chmod(runtime, 0o755)
@@ -74,31 +100,33 @@ def main():
             config = work / "mmdb.conf"
             config.write_text(json.dumps(dict(state_root=str(work / "state"), runtime_root=str(runtime / str(i)),
                 legacy_config=str(work / "legacy.json"), pki_root=str(work / "pki"), advertised_address=node,
-                peer_port=args.port, postgres_port=args.port+10, ssh_config=str(sshconf))))
+                peer_port=args.port, postgres_port=args.port+10, management_port=args.port+30, ssh_config=str(sshconf))))
             os.chmod(config, 0o644)
             configs.append(config)
-            hostkey = private / f"host-{i}"
-            sp.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", hostkey], check=True)
-            os.chmod(hostkey, 0o600)
-            port = args.port + 20 + i
-            with known.open("a") as out:
-                out.write(f"[{node}]:{port} " + hostkey.with_suffix(".pub").read_text())
-            conf.append(f"Host {node}\n HostName {node}\n Port {port}\n User root\n IdentityFile {key}\n UserKnownHostsFile {known}\n IdentitiesOnly yes\n")
-            forced = private / f"agent-{i}"
-            forced.write_text(f'#!/bin/sh\ncase "$SSH_ORIGINAL_COMMAND" in\n *"init-agent --lock") exec runuser -u {user} -- {ctl} init-agent --config {config} --lock;;\n *"init-agent") exec runuser -u {user} -- {ctl} init-agent --config {config};;\n *) exit 1;;\nesac\n')
-            os.chmod(forced, 0o700)
-            auth = private / f"authorized-{i}"
-            auth.write_text(f'command="{forced}",restrict ' + key.with_suffix(".pub").read_text())
-            os.chmod(auth, 0o600)
-            server = private / f"sshd-{i}.conf"
-            server.write_text(f"Port {port}\nListenAddress {node}\nHostKey {hostkey}\nAuthorizedKeysFile {auth}\nPidFile {private}/pid-{i}\nPermitRootLogin forced-commands-only\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM no\nStrictModes no\n")
-            if not args.direct:
-                with (work / "sshd.log").open("w") as log:
-                    processes.append(sp.Popen(["/usr/sbin/sshd", "-D", "-e", "-f", server], stdout=log, stderr=log))
+            if not args.native:
+                hostkey = private / f"host-{i}"
+                sp.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", hostkey], check=True)
+                os.chmod(hostkey, 0o600)
+                port = args.port + 20 + i
+                with known.open("a") as out:
+                    out.write(f"[{node}]:{port} " + hostkey.with_suffix(".pub").read_text())
+                conf.append(f"Host {node}\n HostName {node}\n Port {port}\n User root\n IdentityFile {key}\n UserKnownHostsFile {known}\n IdentitiesOnly yes\n")
+                forced = private / f"agent-{i}"
+                forced.write_text(f'#!/bin/sh\ncase "$SSH_ORIGINAL_COMMAND" in\n *"init-agent --lock") exec runuser -u {user} -- {ctl} init-agent --config {config} --lock;;\n *"init-agent") exec runuser -u {user} -- {ctl} init-agent --config {config};;\n *) exit 1;;\nesac\n')
+                os.chmod(forced, 0o700)
+                auth = private / f"authorized-{i}"
+                auth.write_text(f'command="{forced}",restrict ' + key.with_suffix(".pub").read_text())
+                os.chmod(auth, 0o600)
+                server = private / f"sshd-{i}.conf"
+                server.write_text(f"Port {port}\nListenAddress {node}\nHostKey {hostkey}\nAuthorizedKeysFile {auth}\nPidFile {private}/pid-{i}\nPermitRootLogin forced-commands-only\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM no\nStrictModes no\n")
+                if not args.direct:
+                    with (work / "sshd.log").open("w") as log:
+                        processes.append(sp.Popen(["/usr/sbin/sshd", "-D", "-e", "-f", server], stdout=log, stderr=log))
             with (work / "runtime.log").open("a") as log:
                 workers.append(sp.Popen(["runuser", "-u", user, "--", ctl, "operate", config], stdout=log, stderr=log))
-        sshconf.write_text("".join(conf))
-        os.chmod(sshconf, 0o600)
+        if not args.native:
+            sshconf.write_text("".join(conf))
+            os.chmod(sshconf, 0o600)
         for config in configs:
             deadline = time.monotonic() + 20
             while time.monotonic() < deadline:
@@ -109,11 +137,78 @@ def main():
             else:
                 raise RuntimeError(f"WAITING_FOR_INIT недоступен: {config}")
         print("I02 WAITING_FOR_INIT PASS", flush=True)
+        if args.native:
+            # Реальные TLS сессии, отрицательные запросы до любого durable plan.
+            def native_request(pki, address, payload):
+                ctx=ssl.create_default_context(cafile=str(pki/"ca.crt"))
+                ctx.load_cert_chain(str(pki/"node.crt"),str(pki/"node.key"))
+                with socket.create_connection((address,args.port+30),timeout=10) as raw:
+                    with ctx.wrap_socket(raw,server_hostname=address) as conn:
+                        conn.sendall(json.dumps(payload).encode()+b"\n")
+                        return json.loads(conn.makefile("rb").readline())
+            pki=configs[0].parent/"pki"
+            wrong=dict(nodes=nodes,request=dict(action="create",nodes=nodes,cluster="other-cluster",generated=False))
+            assert "error" in native_request(pki,nodes[0],wrong)
+            print("T11 foreign cluster identity rejected PASS",flush=True)
+            wrong=dict(nodes=[nodes[0],nodes[1],"127.0.0.99"],request=dict(action="probe",nodes=nodes,generated=False))
+            assert "error" in native_request(configs[2].parent/"pki",nodes[0],wrong)
+            print("T10 incorrect peer SAN rejected PASS",flush=True)
+            missing=root/"missing-pki.json"
+            bad=json.loads(configs[0].read_text())
+            bad["pki_root"]=str(root/"missing")
+            missing.write_text(json.dumps(bad))
+            result=sp.run([ctl,"init",*nodes,"--config",missing,"--json"],capture_output=True,text=True,timeout=20)
+            assert result.returncode!=0 and "PKI" in result.stdout
+            assert not any((c.parent/"state/initialization/plan.json").exists() for c in configs)
+            print("T12 missing PKI rejected before reservation PASS",flush=True)
+            if args.no_ssh_path:
+                result=sp.run([ctl,"init",*nodes,"--generate-certs","--dry-run","--config",configs[0],"--json"],capture_output=True,text=True,timeout=20)
+                assert result.returncode!=0 and "openssh-clients" in result.stdout
+                print("T15 optional SSH dependency diagnostic PASS",flush=True)
+            badpki=root/"bad-pki"
+            badpki.mkdir()
+            for item in pki.iterdir():
+                shutil.copyfile(item,badpki/item.name)
+            (badpki/"node.crt").write_text("invalid certificate")
+            try:
+                native_request(badpki,nodes[0],wrong)
+            except ssl.SSLError:
+                print("T07 invalid certificate rejected PASS",flush=True)
+            else:
+                raise RuntimeError("принят повреждённый certificate")
+            shutil.copyfile(pki/"node.crt",badpki/"node.crt")
+            sp.run(["openssl","req","-x509","-newkey","ed25519","-noenc","-days","1","-keyout",badpki/"other.key","-out",badpki/"ca.crt","-subj","/CN=Unrelated CA"],check=True,stdout=sp.DEVNULL,stderr=sp.DEVNULL)
+            try:
+                native_request(badpki,nodes[0],wrong)
+            except ssl.SSLError:
+                print("T09 incorrect CA rejected PASS",flush=True)
+            else:
+                raise RuntimeError("принят неверный CA")
+            shutil.copyfile(pki/"ca.crt",badpki/"ca.crt")
+            ca=root/"infra-pki"
+            sp.run(["openssl","x509","-req","-in",ca/"node-1/node.csr","-CA",ca/"ca.pem","-CAkey",ca/"ca.key","-set_serial","999","-days","0","-extfile",ca/"node-1/extensions.cnf","-out",badpki/"node.crt"],check=True,stdout=sp.DEVNULL,stderr=sp.DEVNULL)
+            if sp.run(["openssl","x509","-in",badpki/"node.crt","-checkend","0","-noout"],capture_output=True).returncode != 0:
+                try:
+                    native_request(badpki,nodes[0],dict(nodes=nodes,request=dict(action="probe",nodes=nodes,generated=False)))
+                except (ssl.SSLError, ValueError, OSError):
+                    print("T08 expired client rejected PASS",flush=True)
+                else:
+                    raise RuntimeError("принят просроченный client certificate")
+            ctx=ssl.create_default_context(cafile=str(pki/"ca.crt"))
+            ctx.load_cert_chain(str(pki/"node.crt"),str(pki/"node.key"))
+            with socket.create_connection((nodes[0],args.port+30),timeout=10) as raw:
+                with ctx.wrap_socket(raw,server_hostname=nodes[0]) as conn:
+                    conn.sendall(b'{"nodes":')
+            print("T13 partial management request disconnected",flush=True)
+
         started = time.monotonic()
         selection = [] if args.existing_certs else ["--generate-certs"]
         if args.profile != "sequential":
             selection += ["--profile", args.profile]
-        command = [ctl, "init", *nodes, *selection, "--config", configs[args.initiator-1]]
+        hosts = [f"{node}.{args.fqdn_suffix}" for node in nodes] if args.fqdn_suffix else nodes
+        if args.fqdn_suffix:
+            assert all({x[4][0] for x in socket.getaddrinfo(host,None,socket.AF_INET)} == {node} for host,node in zip(hosts,nodes))
+        command = [ctl, "init", *hosts, *selection, "--config", configs[args.initiator-1]]
         if args.direct:
             spec = importlib.util.spec_from_file_location("initialization", prefix / "libexec/initialize.py")
             module = importlib.util.module_from_spec(spec)
@@ -132,7 +227,11 @@ def main():
                 def args(self, host, lock=False):
                     return ["runuser", "-u", user, "--", str(overrides.get(host,ctl)), "init-agent",
                             "--config", str(configs[nodes.index(host)])] + (["--lock"] if lock else [])
+            class DirectNative(Direct):
+                def __init__(self, config, generated=False):
+                    super().__init__(config)
             module.SSH = Direct
+            module.Native = DirectNative
             def direct_init(hosts, config):
                 result = module.initialize(SimpleNamespace(hosts=hosts, config=config, profile=None if args.profile == "sequential" else args.profile,
                                                           generate_certs=not args.existing_certs, dry_run=False))
@@ -229,6 +328,8 @@ def main():
                 direct_init(nodes, configs[args.initiator-1])
         else:
             sp.run(command, check=True, timeout=1200)
+        if args.fqdn_suffix:
+            print("T05 FQDN actual DNS resolution PASS",flush=True)
         print(f"I{args.initiator+2:02d}/I06/{'I08' if args.existing_certs else 'I09'} initialization {time.monotonic()-started:.3f}s PASS", flush=True)
         for i, config in enumerate(configs):
             deadline=time.monotonic()+70
@@ -276,11 +377,12 @@ def main():
             def admin(i, action, *values):
                 return json.loads(sp.check_output(["runuser", "-u", user, "--", ctl, "cluster", action,
                                                   configs_runtime[i-1], *map(str, values)], text=True, timeout=40))
+            active_members = [1,2,3]
             def wait_all():
                 deadline = time.monotonic() + 150
                 while time.monotonic() < deadline:
                     statuses = [sp.run(["runuser", "-u", user, "--", ctl, "cluster", "readiness", c],
-                                       capture_output=True, timeout=5) for c in configs_runtime]
+                                       capture_output=True, timeout=5) for c in [configs_runtime[i-1] for i in active_members]]
                     if all(status.returncode == 0 for status in statuses):
                         return
                     time.sleep(.25)
@@ -293,7 +395,7 @@ def main():
                 return sp.check_output(["runuser", "-u", user, "--", "env", f"PGPASSFILE={state}/client.pgpass",
                                         "PGSSLMODE=require" if not physical else "PGSSLMODE=disable",
                                         prefix / "pg/bin/psql", "-XAt", "-v", "ON_ERROR_STOP=1",
-                                        "-h", host, "-p", str(cfg["members"][i-1]["port"]),
+                                        "-h", host, "-p", str(cfg["node"].get("learner_port") or cfg["members"][i-1]["port"]),
                                         "-U", role, "-d", "probe", "-f", "-"], input=text + "\n", text=True, timeout=60).strip()
             wait_all()
             old = admin(1, "status")["Global"]["RequiredWatermark"]
@@ -326,6 +428,10 @@ def main():
                     evidence=json.loads(result.stdout)
                     if evidence["runtime_initialized"] and not evidence["quorum"] and evidence["members"]:
                         print("I26 no quorum:",json.dumps(evidence),flush=True)
+                        if args.native:
+                            observed=native_request(configs[0].parent/"pki",nodes[0],dict(nodes=[],request=dict(action="observe")))
+                            assert observed["result"] == {"process_running":True,"authoritative":False}
+                            print("T17 management liveness without quorum PASS",flush=True)
                         break
                 assert workers[0].poll() is None
                 time.sleep(.25)
@@ -339,7 +445,7 @@ def main():
             def verify_effects(label):
                 wait_all()
                 actual = "\n".join(f"{key}|{v[0]}|{v[1]}" for key,v in sorted(expected.items()))
-                for i in (1,2,3):
+                for i in active_members:
                     assert sql(i, "SELECT id,amount,token FROM accounts ORDER BY id", True) == actual
                 deadline=time.monotonic()+35
                 while True:
@@ -410,6 +516,137 @@ def main():
                 ordinary(2,106)
             if args.recovery or args.retention:
                 verify_effects("Дополнительная exact reconciliation PASS")
+            if args.replacement:
+                assert args.native and args.existing_certs
+                work = root / "4"
+                work.mkdir()
+                for path in (work/"state", work/"pki", runtime/"4"):
+                    path.mkdir(mode=0o700)
+                    shutil.chown(path,user=user,group=user)
+                pki = work/"pki"
+                ca = root/"infra-pki"
+                shutil.copyfile(ca/"ca.pem",pki/"ca.crt")
+                ext = ca/"replacement.cnf"
+                ext.write_text("basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth,clientAuth\nsubjectAltName=IP:127.0.0.14,URI:urn:mmdb:mmdb-infra-test:4\n")
+                sp.run(["openssl","req","-new","-newkey","ed25519","-noenc","-keyout",pki/"node.key","-out",ca/"replacement.csr","-subj","/CN=MMDB replacement"],check=True)
+                sp.run(["openssl","x509","-req","-in",ca/"replacement.csr","-CA",ca/"ca.pem","-CAkey",ca/"ca.key","-set_serial","4","-days","30","-extfile",ext,"-out",pki/"node.crt"],check=True)
+                for path in pki.iterdir():
+                    shutil.chown(path,user=user,group=user)
+                    path.chmod(0o600)
+                config = work/"mmdb.conf"
+                value = json.loads(configs[0].read_text())
+                value.update(state_root=str(work/"state"),runtime_root=str(runtime/"4"),pki_root=str(pki),legacy_config=str(work/"legacy.json"),advertised_address="127.0.0.14")
+                config.write_text(json.dumps(value))
+                config.chmod(0o644)
+                configs.append(config)
+                workers.append(start_member(4))
+                deadline=time.monotonic()+20
+                while time.monotonic()<deadline:
+                    result=sp.run([ctl,"status","--config",config,"--json"],capture_output=True,text=True,timeout=10)
+                    if result.returncode==2 and json.loads(result.stdout)["state"]=="WAITING_FOR_INIT":
+                        break
+                    time.sleep(.25)
+                else:
+                    raise RuntimeError("candidate не запущен")
+                for action in ("add","remove"):
+                    result=sp.run([ctl,action,"127.0.0.14","--config",configs[0],"--json"],capture_output=True,text=True,timeout=10)
+                    assert result.returncode!=0 and "три voters" in result.stdout
+                print("M09 minimum voters guard PASS",flush=True)
+                if args.replacement_unavailable:
+                    admin(3,"stop")
+                    assert workers[2].wait(timeout=45)==0
+                    target=Path(internal[2]["state_dir"])/"3"
+                    for name in ("data","raft"):
+                        (target/name).rename(target/(name+"-lost-preserved"))
+                    print("Недоступный target: PGDATA и GCS сохранены вне active paths",flush=True)
+                cmd=[ctl,"replace",nodes[2],"127.0.0.14","--config",configs[0],"--json"]
+                if args.replacement_interrupt:
+                    try:
+                        leader_before=admin(1,"status")["Leader"]
+                    except sp.SubprocessError:
+                        leader_before=None
+                    operation=sp.Popen(cmd)
+                    try:
+                        deadline=time.monotonic()+70
+                        stale=False
+                        while time.monotonic()<deadline and operation.poll() is None:
+                            try:
+                                observed=admin(1,"replacement-status")
+                                if observed.get("Lease") and observed["Membership"]["Operation"]["Phase"]!="promote":
+                                    stale=True
+                                    print("M15/M18 authoritative interrupted lease:",json.dumps(observed),flush=True)
+                                    break
+                            except sp.SubprocessError:
+                                pass
+                            time.sleep(.25)
+                        assert stale,"не достигнут применимый lease"
+                    finally:
+                        if operation.poll() is None:
+                            operation.terminate()
+                        operation.wait(timeout=45)
+                    # Процессы остановлены как fault control, durable state
+                    # остаётся на месте, включая согласованный lease.
+                    for worker in workers:
+                        if worker.poll() is None: worker.terminate()
+                    for worker in workers:
+                        worker.wait(timeout=45)
+                    for i in (1,2,4): workers[i-1]=start_member(i)
+                    deadline=time.monotonic()+90
+                    while time.monotonic()<deadline:
+                        try:
+                            observed=admin(1,"replacement-status")
+                            if observed.get("Lease") or set(observed["Membership"]["Voters"])=={1,2,4}:
+                                break
+                        except sp.SubprocessError:
+                            pass
+                        time.sleep(.5)
+                    else:
+                        raise RuntimeError("replacement authority недоступна после restart")
+                    try:
+                        leader_after=admin(1,"status")["Leader"]
+                    except sp.SubprocessError:
+                        leader_after=None
+                    print(f"Replacement leader before={leader_before} after={leader_after}",flush=True)
+                    if leader_before and leader_after and leader_before!=leader_after and observed.get("Lease"):
+                        print("M16 leader change during outstanding replacement PASS",flush=True)
+                    cmd=[ctl,"replace",nodes[2],"127.0.0.14","--config",configs[1],"--json"]
+                sp.run(cmd,check=True,timeout=420)
+                if args.replacement_interrupt:
+                    print("M15/M18 exact resumable replacement PASS",flush=True)
+                if args.replacement_unavailable:
+                    print("M11/M13 combined state loss replacement PASS",flush=True)
+                active_members[:]=[1,2,4]
+                configs_runtime.append(work/"state/initialization/config.json")
+                internal.append(json.loads(configs_runtime[3].read_text()))
+                wait_all()
+                print("M10 replacement authoritative:",json.dumps(admin(1,"replacement-status")),flush=True)
+                sp.run(cmd,check=True,timeout=60)
+                observed=json.loads(sp.check_output([ctl,"nodes","--config",configs[0],"--json"],text=True,timeout=30))
+                assert {m["id"] for m in observed["members"]}=={1,2,4}
+                print("M01 nodes authoritative inventory PASS",flush=True)
+                rejected=native_request(configs[2].parent/"pki",nodes[0],dict(nodes=nodes,request=dict(action="probe",nodes=nodes,generated=False)))
+                assert "error" in rejected
+                print("T18 removed member authority rejected PASS",flush=True)
+                ordinary(4,107)
+                ordinary(1,108)
+                ordinary(2,109)
+                verify_effects("M10/M20/M22/M25 exact reconciliation PASS")
+                for i in active_members:
+                    admin(i,"stop")
+                    assert workers[i-1].wait(timeout=45)==0
+                for i in active_members:
+                    workers[i-1]=start_member(i)
+                wait_all()
+                assert {m for m in admin(1,"replacement-status")["Membership"]["Voters"]}==set(active_members)
+                ordinary(4,110)
+                verify_effects("M24 full restart after replacement PASS")
+                for i in active_members:
+                    historical_key=hashlib.sha256(b"mmdb-infra-test:baseline:1").hexdigest()[:32]
+                    historical=json.loads(sql(i,f"SELECT mmdb_client.transaction_status('{historical_key}');"))
+                    assert historical["decision"]=="COMMIT" and historical["completion"]=="RELEASED",historical
+                print("M23 historical lookup after replacement PASS",flush=True)
+
+
 
     finally:
         for process in workers + processes:

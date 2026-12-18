@@ -586,7 +586,12 @@ func (c *Controller) recoverPass(ctx context.Context, s *durableState, status *S
 	// S1, learners и последовательного профиля действуют прежние границы.
 	rejoinAtRelease := rejoin && (v.Active.Decision == "" ||
 		v.Active.SplitFloor.CaptureGrant != 0 && v.Active.ValidSplitFloor() && v.Active.Sequence > v.Released)
-	if !v.Learner && node.ExecutionTrialEnabled() && !v.Target.Ready && v.Target.EvidenceVersion != 0 &&
+	// Во время согласованной замены ready-open запрещён maintenance lease.
+	// Surviving voter с проверенным released prefix и без активного решения
+	// использует штатный P8 finish с повторной authoritative проверкой.
+	// Это восстанавливает READY до выдачи S1 learner, не меняя RSM replay.
+	replacementFinish := v.ReplacementSurvivor && v.Active.ID == "" && s.Pending == nil
+	if !replacementFinish && !v.Learner && node.ExecutionTrialEnabled() && !v.Target.Ready && v.Target.EvidenceVersion != 0 &&
 		a.Watermark == v.Released && (s.Pending == nil || s.Current != nil && *s.Current == *local) {
 		c.report(status, Validating)
 		ready, err := c.finishRejoin(ctx, node, w, s, v, status, evidence)

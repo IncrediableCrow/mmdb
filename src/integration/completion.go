@@ -54,11 +54,16 @@ func (r *cluster) work(m *memberRuntime) {
 			} else if m.autoRestore && m.db == nil {
 				r.autoSST(m)
 			} else if r.c.Dynamic && m.node.Load() != nil && m.db == nil && !m.pgStopped.Load() && !time.Now().Before(m.nextStart) {
-				m.nextStart = time.Now().Add(time.Second)
-				if err := r.startPostgres(ctx, m); err != nil {
-					m.last.LastError = err.Error()
-					if r.managed && r.ctx.Err() == nil {
-						r.failRuntime(err)
+				// После restart persisted recovery identity может уже относиться
+				// к более новой epoch, чем пока применённый Raft snapshot.
+				// Как и Run, ждём применения сохранённого committed suffix.
+				if status := m.node.Load().Status(); status.Applied >= status.Committed {
+					m.nextStart = time.Now().Add(time.Second)
+					if err := r.startPostgres(ctx, m); err != nil {
+						m.last.LastError = err.Error()
+						if r.managed && r.ctx.Err() == nil {
+							r.failRuntime(err)
+						}
 					}
 				}
 			} else {

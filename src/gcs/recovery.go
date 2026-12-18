@@ -11,14 +11,15 @@ import (
 // RecoveryView связывает непрерывную последовательность решений, текущую
 // регистрацию и границу RELEASE с одной applied позицией GCS.
 type RecoveryView struct {
-	Learner     bool
-	Index, Term uint64
-	Released    uint64
-	Base        uint64
-	Target      Readiness
-	Members     [3]protocol.MemberID
-	Active      TransactionOutcome
-	Decisions   []RecoveryDecision
+	Learner             bool
+	ReplacementSurvivor bool
+	Index, Term         uint64
+	Released            uint64
+	Base                uint64
+	Target              Readiness
+	Members             [3]protocol.MemberID
+	Active              TransactionOutcome
+	Decisions           []RecoveryDecision
 	// BaselineHistory содержит только authoritative metadata, без MWS.
 	BaselineHistory []RecoveryDecision
 	cursor          *recoveryCursor
@@ -74,7 +75,9 @@ func (s *Service) readRecoveryView(ctx context.Context, cluster protocol.Cluster
 			return RecoveryView{}, foundation.Wrap(foundation.StorageFailure, "gcs.recovery.view.term", err)
 		}
 		view := RecoveryView{Index: l.applied, Term: term, Released: t.floor, Target: t.readiness[target],
-			Members: l.membership.Voters, Learner: l.membership.Learner == target}
+			Members: l.membership.Voters, Learner: l.membership.Learner == target,
+			ReplacementSurvivor: t.maintenance != nil && t.maintenance.Phase == "REPLACEMENT_AUTHORIZED" &&
+				l.membership.voter(target) && !t.draining(target)}
 		identity := l.membership.identity(s.config.Identity)
 		if cursor {
 			result, err := t.recoveryCursor(identity, view, database, target, checkpoint, metadataOnly)

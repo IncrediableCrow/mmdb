@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Административная оркестрация первоначальной установки через доверенный SSH."""
+"""Административная оркестрация через native mTLS и первоначальную подготовку PKI."""
 import argparse
 import base64
 import contextlib
@@ -14,6 +14,8 @@ import re
 import secrets
 import selectors
 import socket
+import ssl
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -142,9 +144,9 @@ class Agent:
             require(all(p.name in ("agent.lock", "coordinator.lock", "ca.key", "ca.crt")
                         or p.name.startswith(".initialization-") for p in self.ctrl.iterdir()), "утрачена ранее опубликованная bootstrap identity")
 
-    def runtime_config(self, plan, state, ipc):
-        member = self.member(plan["nodes"])
-        ca, cert, key = self.pki(plan["generated"])
+    def runtime_config(self, plan, state, ipc, enrollment=None):
+        member = enrollment["Member"] if enrollment else self.member(plan["nodes"])
+        ca, cert, key = self.pki(plan["generated"] and not enrollment)
         return dict(profile="p10-local", cluster_id=plan["cluster"],
                     dynamic_membership=True, long_history=True, read_trial=True,
                     database="probe", state_dir=str(state), ipc_dir=str(ipc),
@@ -154,7 +156,8 @@ class Agent:
                              peer=f'{addr}:{self.d["peer_port"]}')
                         for i, addr in enumerate(plan["nodes"], 1)],
                     node=dict(member=member, ca=str(ca), certificate=str(cert), key=str(key),
-                              principal=plan["principal"], **({"auto_sst": True} if plan.get("auto_sst") else {})))
+                              principal=plan["principal"], **({"auto_sst": True} if plan.get("auto_sst") else {}),
+                              **({"learner_port": self.d["postgres_port"] + 3, "learner_enrollment": enrollment} if enrollment else {})))
 
     def admin(self, action, *args, allowed=(0,)):
         out = command([CTL, "cluster", action, self.config, *args], allowed=allowed)
@@ -272,6 +275,10 @@ class Agent:
         action = request["action"]
         if action == "probe":
             return self.probe(request)
+        if action in ("candidate-info", "enroll"):
+            import membership
+            with self.lock("agent.lock"):
+                return membership.candidate(self, request)
         with self.lock("agent.lock"):
             if action == "create":
                 return self.create(request)
@@ -387,10 +394,10 @@ class Agent:
         require(cert == dict(cluster=plan["cluster"], member=member, ca=plan["ca"]),
                 "сертификат не соответствует bootstrap identity")
 
-    def bootstrap(self, plan):
+    def bootstrap(self, plan, enrollment=None):
         attempt = read(self.ctrl / "attempt.json")
         if attempt:
-            config = self.runtime_config(plan, attempt["state"], attempt["ipc"])
+            config = self.runtime_config(plan, attempt["state"], attempt["ipc"], enrollment)
             saved_config = read(self.config)
             if (Path(attempt["state"]) / "installation.json").exists():
                 require(saved_config == config, "конфликт сохранённого config")
@@ -419,7 +426,7 @@ class Agent:
         attempt = dict(state=str(self.root / ("state" + suffix)),
                        ipc=str(self.runtime / ("ipc" + suffix)))
         save(self.ctrl / "attempt.json", attempt)
-        save(self.config, self.runtime_config(plan, attempt["state"], attempt["ipc"]))
+        save(self.config, self.runtime_config(plan, attempt["state"], attempt["ipc"], enrollment))
         self.admin("init-check")
         command([CTL, "cluster", "bootstrap", self.config],
                 env=dict(os.environ, MMDB_BOOTSTRAP_PASSWORD=plan["password"]), timeout=240)
@@ -547,17 +554,115 @@ def wait_for(description, check, seconds=100):
     raise RuntimeError(f"{description}: истекло ожидание, {last or 'условие не достигнуто'}")
 
 
+class Native:
+    """Прямой mTLS к supervisor, локальный оператор читает установленную PKI."""
+    def __init__(self, config, generated=False):
+        self.config = config
+        self.hosts = {}
+        self.guard = None
+        root = Path(config["state_root"]) / "initialization" if generated else Path(config["pki_root"])
+        try:
+            self.tls = ssl.create_default_context(cafile=str(root / "ca.crt"))
+            self.tls.minimum_version = ssl.TLSVersion.TLSv1_3
+            self.tls.load_cert_chain(str(root / "node.crt"), str(root / "node.key"))
+            san = openssl("x509", "-in", root / "node.crt", "-noout", "-ext", "subjectAltName")
+            identities = re.findall(r"URI:(urn:mmdb:[a-z][a-z0-9_-]{0,47}:[0-9]+)", san)
+            require(len(identities) == 1 and re.fullmatch(r"urn:mmdb:[a-z][a-z0-9_-]{0,47}:[123]", identities[0]),
+                    "неверная management TLS identity")
+            self.cluster = identities[0].rsplit(":", 1)[0]
+        except (OSError, ssl.SSLError, KeyError) as exc:
+            raise RuntimeError("management PKI недоступна или недействительна; установите ca.crt, node.crt и node.key") from exc
+
+    def connect(self, host, request=None, lock=False):
+        sock = socket.create_connection((host, self.config.get("management_port", 57432)), timeout=10)
+        conn = sock
+        try:
+            conn = self.tls.wrap_socket(sock, server_hostname=host)
+            nodes = sorted(self.hosts, key=ipaddress.IPv4Address)
+            identity = f"{self.cluster}:{nodes.index(host)+1}"
+            identities = [value for kind, value in conn.getpeercert().get("subjectAltName", ()) if kind == "URI"]
+            require(identities == [identity], "management peer identity mismatch")
+            conn.settimeout(300)
+            conn.sendall(json.dumps(dict(nodes=nodes, lock=lock, request=request)).encode()+b"\n")
+            return conn
+        except BaseException:
+            conn.close()
+            raise
+
+    def check_guard(self):
+        if self.guard is not None:
+            require(not self.guard.is_set(), "утрачено соединение с координатором init")
+
+    def call(self, host, request):
+        try:
+            self.check_guard()
+            with self.connect(host, request) as conn, conn.makefile("rb") as stream:
+                raw = stream.readline(4*1024*1024+1)
+                require(len(raw) <= 4*1024*1024, "management response слишком велик")
+                response = json.loads(raw)
+                require("result" in response, response.get("error", "management response rejected"))
+            self.check_guard()
+            return response["result"]
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise RuntimeError(f"{host}: {request['action']}: {exc}") from exc
+
+    @contextlib.contextmanager
+    def lock(self, host):
+        with self.connect(host, lock=True) as conn, conn.makefile("rb") as stream:
+            require(stream.readline(256) == b"LOCKED\n", f"{host}: coordinator lock rejected")
+            finished = threading.Event()
+            lost = threading.Event()
+            self.guard = lost
+            def heartbeat():
+                while not finished.wait(5):
+                    try:
+                        conn.sendall(b"PING\n")
+                    except OSError:
+                        lost.set()
+                        return
+            worker = threading.Thread(target=heartbeat, daemon=True)
+            worker.start()
+            try:
+                yield
+            finally:
+                finished.set()
+                worker.join(timeout=5)
+                self.guard = None
+
+
+class CertificatesPrepared(Exception):
+    pass
+
+
 def initialize(args):
+    try:
+        return initialize_once(args)
+    except CertificatesPrepared:
+        args.native_generated = True
+        return initialize_once(args)
+
+
+def initialize_once(args):
     config = read(Path(args.config))
     hosts = {resolve(host): host for host in args.hosts}
     nodes = sorted(hosts, key=ipaddress.IPv4Address)
     require(len(set(nodes)) == 3, "нужны три различных адреса")
     require(len(local_addresses(config).intersection(nodes)) == 1, "init выполняется с одного из участников")
-    ssh = SSH(config)
+    native_generated = getattr(args, "native_generated", False)
+    existing_plan = read(Path(config["state_root"]) / "initialization" / "plan.json", {})
+    if args.generate_certs and existing_plan.get("generated") and (Path(config["state_root"]) / "initialization" / "complete.json").exists():
+        native_generated = True
+        args.native_generated = True
+    if args.generate_certs and not native_generated:
+        require(shutil.which("ssh"), "--generate-certs требует optional openssh-clients и доверенный SSH")
+        ssh = SSH(config)
+    else:
+        existing_plan = read(Path(config["state_root"]) / "initialization" / "plan.json", {})
+        ssh = Native(config, generated=native_generated or existing_plan.get("generated", False))
     ssh.hosts = hosts
     first = nodes[0]
     def discover():
-        return [ssh.call(node, dict(action="probe", nodes=nodes, generated=args.generate_certs)) for node in nodes]
+        return [ssh.call(node, dict(action="probe", nodes=nodes, generated=args.generate_certs or getattr(args, "native_generated", False))) for node in nodes]
     probes = discover()
     require([p["member"] for p in probes] == [1, 2, 3], "конфликт member identity")
     require(len({p["version"] for p in probes}) == 1 and len({p["source"] for p in probes}) == 1 and len({digest(p["stamp"]) for p in probes}) == 1 and len({tuple(p["ports"]) for p in probes}) == 1,
@@ -653,12 +758,13 @@ def initialize(args):
         stage("Резервирование единой identity")
         for node in nodes:
             require(ssh.call(node, dict(action="reserve", plan=plan)) == binding, "конфликт reservation")
-        if generated:
+        if generated and not isinstance(ssh, Native):
             stage("Подготовка сертификатов")
             for i, node in enumerate(nodes, 1):
                 csr = call(node, "csr")
                 cert = call(first, "sign", member=i, csr=csr)
                 call(node, "cert", certificate=cert)
+            raise CertificatesPrepared()
         stage("Инициализация PostgreSQL")
         for node in nodes:
             call(node, "bootstrap")
@@ -746,16 +852,47 @@ def local_status(args, action):
     released = global_state.get("RequiredWatermark") if quorum else None
     observations = {item["Origin"]["Member"]: item for item in global_state.get("CurrentReadiness", [])
                     if item.get("Origin", {}).get("Member")}
+    configured = {item["Member"]["id"]: item for item in value.get("Members", [])}
+    member_state = None
+    if quorum and agent.config == config:
+        try:
+            from membership import local_admin
+            member_state = local_admin(agent, "replacement-status")
+        except (RuntimeError, OSError, subprocess.SubprocessError):
+            pass
+    inventory = {member: item["Member"].get("peer") for member, item in configured.items()}
+    roles = {}
+    if member_state:
+        membership = member_state["Membership"]
+        bindings = membership.get("Bindings", [{}, {}, {}])
+        genesis = {m["id"]: m["peer"] for m in read(config)["members"]}
+        inventory = {member: bindings[i].get("Endpoint") or genesis.get(member)
+                     for i, member in enumerate(membership["Voters"]) if member}
+        roles = {member: "voter" for member in inventory}
+        if membership["Learner"]:
+            learner = membership["Learner"]
+            inventory[learner] = membership["Operation"].get("Binding", {}).get("Endpoint") or genesis.get(learner)
+            roles[learner] = "learner"
     members = []
-    for item in value.get("Members", []):
-        spec = item["Member"]
-        member = spec["id"]
+    for member, peer in sorted(inventory.items()):
+        item = configured.get(member, {})
         agreed = observations.get(member) if quorum else None
         watermark = agreed["Watermark"] if agreed and agreed.get("EvidenceVersion") else None
-        members.append(dict(id=member, peer=spec.get("peer"), role="leader" if quorum and value.get("Leader") == member else "voter" if agreed else "unknown",
+        local_recovery = item.get("Recovery", {}) if item.get("GCS") else {}
+        fallback = item.get("Fallback", {}) if item.get("GCS") else {}
+        pins = [pin for pin in (global_state.get("Lifecycle", {}).get("Pins") or {}).values()
+                if quorum and pin.get("Receiver", {}).get("Member") == member]
+        donors = sorted({pin["Donor"]["Member"] for pin in pins if pin.get("Donor", {}).get("Member")})
+        members.append(dict(id=member, peer=peer, role="leader" if quorum and value.get("Leader") == member else roles.get(member, "unknown"),
                             agreed_ready=agreed.get("Ready") if agreed else None,
                             local_eligible=item.get("Eligible") if item.get("GCS") else None,
-                            agreed_lag=released-watermark if released is not None and watermark is not None and watermark <= released else None))
+                            agreed_lag=released-watermark if released is not None and watermark is not None and watermark <= released else None,
+                            recovery_phase=local_recovery.get("Phase"),
+                            recovery_mode=fallback.get("Path") or ("S1" if any(p.get("Certified") for p in pins) else None),
+                            recovery_donors=donors if quorum else None,
+                            recovery_pins=pins if quorum else None,
+                            local_watermark=local_recovery.get("LocalWatermark"),
+                            recovery_error=fallback.get("LastError") or local_recovery.get("LastError") or None))
     local_id = read(config).get("node", {}).get("member")
     local_ready = any(m["id"] == local_id and m["local_eligible"] for m in members)
     local = next((item for item in value.get("Members", []) if item["Member"]["id"] == local_id), {})
@@ -784,12 +921,16 @@ def local_status(args, action):
         state = "RECOVERING"
     elif not local.get("GCS"):
         state = "STARTING"
-    if launch and not (agent.ctrl / "complete.json").exists():
+    if launch and not (agent.ctrl / "complete.json").exists() and not (agent.ctrl / "deployment.json").exists():
         state = "INITIALIZING"
     return dict(version=1, state=state, cluster_id=value.get("Cluster"), quorum=quorum,
                 authoritative=quorum, profile=launch["phase"] if launch else None,
                 released=released, admission=admission, admission_reason=admission_reason,
-                readiness_authoritative=readiness_authoritative, recovery_phase=recovery.get("Phase"), members=members), 0 if state == "READY" else 2
+                readiness_authoritative=readiness_authoritative, recovery_phase=recovery.get("Phase"), members=members,
+                membership_authoritative=member_state is not None,
+                membership_epoch=member_state["Membership"]["Epoch"] if member_state else None,
+                membership_operation=member_state["Membership"]["Operation"] if member_state else None,
+                membership_lease=member_state.get("Lease") if member_state else None), 0 if state == "READY" else 2
 
 
 def main():
@@ -805,6 +946,9 @@ def main():
     agent.add_argument("--lock", action="store_true")
     for action in ("status", "health", "nodes"):
         subs.add_parser(action)
+    for action in ("add", "remove", "replace"):
+        sub = subs.add_parser(action)
+        sub.add_argument("hosts", nargs=2 if action == "replace" else 1)
     for sub in subs.choices.values():
         sub.add_argument("--config", default=DEFAULT)
         sub.add_argument("--json", action="store_true")
@@ -840,6 +984,9 @@ def main():
             return 0
         if args.action == "init":
             result, code = initialize(args), 0
+        elif args.action in ("add", "remove", "replace"):
+            import membership
+            result, code = membership.change(args), 0
         else:
             result, code = local_status(args, args.action)
         if args.json or args.action == "health":
@@ -855,6 +1002,15 @@ def main():
                     lag = member["agreed_lag"]
                     print(f"{member['id']:<3} {member['peer'] or '—':<25} {member['role']:<7} "
                           f"{str(ready) if ready is not None else 'unknown':<13} {lag if lag is not None else 'unknown'}")
+                    if member.get("recovery_mode") or member.get("recovery_error"):
+                        print(f"    Recovery: {member.get('recovery_mode') or 'unknown'} {member.get('recovery_phase') or ''}"
+                              f" donors={member.get('recovery_donors')} {member.get('recovery_error') or ''}")
+            if result.get("membership_lease"):
+                operation = result.get("membership_operation") or {}
+                print(f"Operation: {result['membership_lease']['ID']} ({operation.get('Phase') or result['membership_lease']['Phase']})")
+        elif args.action == "replace":
+            print("Member replacement completed.")
+            print(json.dumps(result, indent=2, ensure_ascii=False))
         elif result["state"] == "ALREADY_INITIALIZED":
             print("Cluster already initialized.")
         else:
@@ -863,7 +1019,7 @@ def main():
         return code
     except KeyboardInterrupt:
         print(json.dumps({"version": 1, "state": "INTERRUPTED",
-                          "reason": "Повторите init с теми же участниками для точной сверки."}, ensure_ascii=False),
+                          "reason": "Повторите ту же административную команду для точной сверки."}, ensure_ascii=False),
               file=sys.stdout if args.json and args.action != "init-agent" else sys.stderr)
         return 130
     except (RuntimeError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:

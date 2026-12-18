@@ -20,6 +20,8 @@ type InitializationDefaults struct {
 	AdvertisedAddress string `json:"advertised_address"`
 	PeerPort          uint16 `json:"peer_port"`
 	PostgresPort      uint16 `json:"postgres_port"`
+	ManagementAddress string `json:"management_address,omitempty"`
+	ManagementPort    uint16 `json:"management_port,omitempty"`
 	SSHConfig         string `json:"ssh_config,omitempty"`
 }
 
@@ -42,6 +44,12 @@ func ReadInitializationDefaults(path string) (InitializationDefaults, error) {
 		if !safePath.MatchString(p) || filepath.Clean(p) != p {
 			return d, errors.New("неверный путь конфигурации сервиса")
 		}
+	}
+	if d.ManagementPort == 0 {
+		d.ManagementPort = 57432
+	}
+	if d.ManagementPort == d.PeerPort || (d.ManagementPort >= d.PostgresPort && d.ManagementPort <= d.PostgresPort+2) {
+		return d, errors.New("management port занят")
 	}
 	if d.StateRoot == d.RuntimeRoot || d.PeerPort == 0 || d.PostgresPort == 0 || d.PostgresPort > 65533 ||
 		(d.PeerPort >= d.PostgresPort && d.PeerPort <= d.PostgresPort+2) {
@@ -166,6 +174,11 @@ func ServeInitializedNode(ctx context.Context, path string) error {
 	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		return &StartupError{err}
 	}
+	stopManagement, err := startManagement(ctx, d, path)
+	if err != nil {
+		return &StartupError{err}
+	}
+	defer stopManagement()
 	_ = os.Remove(filepath.Join(d.RuntimeRoot, "phase.json"))
 	launch, err := waitInitialization(ctx, d, nil)
 	if ctx.Err() != nil {

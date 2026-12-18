@@ -5,14 +5,13 @@ MMDB — экспериментальная распределённая multi-m
 ## Quick Start
 
 На трёх новых серверах Oracle Linux 10 необходимы одинаковая версия MMDB,
-взаимная доступность peer TCP 57431 и однозначно разрешаемые IPv4-адреса.
-Администратор запускает init от root с одного из участников. Необходим
-заранее настроенный доверенный SSH-доступ root ко всем трём узлам, включая
-локальный узел, с проверенными host keys и неинтерактивной аутентификацией.
-Для имен DNS SSH проверяет ключ соответствующего имени. Инициализация
-использует SSH только для административных операций, дальнейшая репликация
-работает через mTLS GCS.
+взаимная доступность TCP 57431 и 57432, однозначно разрешаемые IPv4-адреса.
+Администратор запускает init от root с одного из участников.
 
+### Предварительно установленные сертификаты
+
+Предоставьте каждому участнику сертификаты выделенной CA кластера
+(см. требования PKI ниже). SSH client, SSH server и SSH host keys не требуются.
 На каждом сервере при наличии настроенного репозитория RPM выполните:
 
 ```sh
@@ -23,6 +22,17 @@ systemctl enable --now mmdb
 Сервис нового узла ожидает инициализацию. На любом из трёх серверов:
 
 ```sh
+mmdbctl init node-1 node-2 node-3 --profile multimaster
+mmdbctl status
+```
+
+### Автоматическая подготовка сертификатов
+
+Для этого режима требуется дополнительный пакет openssh-clients и заранее
+настроенный доверенный SSH-доступ root ко всем трём узлам, с проверенными host
+keys и неинтерактивной аутентификацией. После установки MMDB и запуска сервиса:
+
+```sh
 mmdbctl init node-1 node-2 node-3 --generate-certs --profile multimaster
 mmdbctl status
 ```
@@ -30,8 +40,10 @@ mmdbctl status
 `multimaster` явно выбирает конкурентный экспериментальный профиль.
 Обычный init без `--profile` сохраняет последовательный профиль и выключенные
 experimental flags. `--generate-certs` создаёт CA на первом по IPv4 узле,
-закрытые ключи участников создаются локально. Продление generated certificates требует отдельной административной процедуры. При использовании заранее
-подготовленной PKI опустите этот флаг. Повтор той же команды продолжает
+закрытые ключи участников создаются локально. После подготовки используется
+native mTLS management. Продление generated certificates требует отдельной
+административной процедуры. При отсутствующей или недействительной
+предоставленной PKI init завершится ошибкой. Повтор той же команды продолжает
 durable bootstrap либо сообщает о завершённой установке.
 
 ```sh
@@ -39,9 +51,8 @@ mmdbctl health --json
 mmdbctl nodes --json
 ```
 
-Проверки квалификации на независимых физических серверах с systemd и
-сетевым bootstrap ещё открыты. В локальном стенде проверяется тот же
-оркестратор с реальными PostgreSQL и GCS.
+Проверки на независимых физических серверах с systemd остаются открытыми.
+Локальный сетевой стенд использует реальные mTLS, PostgreSQL и GCS.
 
 ## Назначение и возможности
 
@@ -148,7 +159,7 @@ sudo dnf install ./mmdb-runtime-p13-0.1.0-0.5.p13.el10."$(uname -m)".rpm
 rpm -V mmdb-runtime-p13
 ```
 
-Сборка создаёт runtime RPM, matching devel RPM с headers и PGXS, SRPM, manifests и SHA256. Runtime prefix версионный, `/opt/mmdb-p13/0.1.0-0.5.p13.el10`. Проверяйте `postgres-build.json` и `build-provenance.json` перед установкой. ABI extension привязан к server SHA256. Для разработки установите devel RPM той же версии.
+Сборка создаёт runtime RPM, matching devel RPM с headers и PGXS, SRPM, manifests и SHA256. Runtime prefix версионный, `/opt/mmdb-p13/0.1.0-0.6.p13.el10`. Проверяйте `postgres-build.json` и `build-provenance.json` перед установкой. ABI extension привязан к server SHA256. Для разработки установите devel RPM той же версии.
 
 Установка и удаление RPM не выполняют bootstrap и не удаляют пользовательские state directories. Остановите runtime штатным способом перед удалением. Offline upgrade поддерживает проверенную замену совместимой extension при побайтно неизменном server binary и остановке всех runtime. Проверяйте совместимость через `mmdbctl cluster upgrade-offline` с точными старыми и новыми config и SHA256. Rolling upgrade и downgrade после несовместимого изменения persisted state не квалифицированы. RPM устанавливает unified systemd unit, конфигурацию по умолчанию и CLI в PATH. При первой установке единственной версии на чистой системе RPM создаёт ссылку active. Установка последующих версий сохраняет существующий выбор и не запускает сервис.
 
@@ -167,7 +178,7 @@ durable initialization plan, внутренний config и сгенериров
 
 Для инфраструктурной PKI предоставьте читаемые сервисным пользователем
 `/etc/mmdb/pki/ca.crt`, `node.crt`, `node.key` с закрытыми правами на ключ.
-Все сертификаты должны принадлежать одной CA, содержать IP SAN для
+Все сертификаты должны принадлежать выделенной CA конкретного кластера (не общесистемной CA с неограниченной выдачей identities), содержать IP SAN для
 advertised IPv4, EKU clientAuth/serverAuth и URI `urn:mmdb:<cluster>:<member>`,
 где member 1–3 соответствует числовому порядку IPv4. При нескольких адресах
 узла можно задать `advertised_address` в mmdb.conf. `--dry-run` выполняет
@@ -179,8 +190,20 @@ advertised IPv4, EKU clientAuth/serverAuth и URI `urn:mmdb:<cluster>:<member>`,
 готовый локальный член, 2 — недостаточно readiness evidence либо ожидание
 init, 1 — ошибка конфигурации, IPC или административной операции.
 `nodes` показывает согласованные наблюдения. При отсутствии evidence lag
-возвращается как null. Сетевой доступ для init требует доверия SSH к
-каждому узлу, включая инициатора.
+возвращается как null. Имена DNS разрешаются в единственный сертифицированный IPv4.
+
+| Endpoint | TCP порт | Направление | Аутентификация |
+| --- | --- | --- | --- |
+| Management | 57432 | Между узлами, до и после init | mTLS 1.3, cluster/member URI, IP SAN |
+| GCS/Raft и recovery transfer | 57431 | Между членами после bootstrap | mTLS, согласованный membership |
+| PostgreSQL | 56431–56434 | Локальные SQL клиенты | PostgreSQL TLS и аутентификация |
+| SSH | По конфигурации инфраструктуры | Только явный режим подготовки PKI | Проверенные SSH host keys |
+
+Разрешите входящие и исходящие TCP 57431/57432 между доверенными узлами.
+Management listener управляется supervisor, адрес и порт задаются через
+`management_address` и `management_port` в mmdb.conf. При отсутствии quorum
+он остаётся доступен, операции с согласованным состоянием требуют quorum.
+API ограничен типизированными операциями и не предоставляет удалённый shell.
 
 Init резервирует единую identity на всех трёх участниках до bootstrap.
 При прерывании повторите ту же команду с любым порядком тех же адресов.
@@ -192,6 +215,25 @@ bootstrap. При утрате identity существующего участн�
 Для SQL используйте стандартный psql локально с файлом
 `/var/lib/mmdb/state/client.pgpass` и портом своего member. Выдавайте пароль
 приложениям только после успешной инициализации.
+
+### Управление составом
+
+```sh
+mmdbctl nodes --json
+mmdbctl replace node-3 node-4 --json
+```
+
+Текущий consensus contract поддерживает три voters и согласованную замену
+через временный learner. Независимые `add` и `remove` отклоняются.
+Новый узел должен ожидать init, иметь ту же версию и сертификат выделенной
+CA с IP SAN нового узла и URI свежего member ID (следующий allocator ID).
+Для первой замены это ID 4. PKI управляется инфраструктурой. Команду replace
+выполняют с выжившего READY voter; повтор с теми же адресами сверяет
+согласованный lease и продолжает операцию. Новый участник самостоятельно
+подтверждает назначение у двух surviving voters, затем существующий механизм
+recovery выполняет transfer и promotion. Удалённый участник сохраняет
+локальные файлы. Потеря полной локальной identity требует доверенного
+replacement или отдельного восстановления; новый genesis не создаётся.
 
 ### Низкоуровневая установка и диагностика
 
@@ -214,19 +256,19 @@ sudo install -d -m 0700 -o mmdb-preview -g mmdb-preview /var/lib/mmdb-preview
 `bootstrap-password`. CA key оставьте на доверенной машине. Генератор выпускает
 тестовые сертификаты сроком 30 дней. В каждом полученном config до bootstrap
 установите `postgres_prefix` в
-`/opt/mmdb-p13/0.1.0-0.5.p13.el10/pg`. Из защищённого staging-каталога
+`/opt/mmdb-p13/0.1.0-0.6.p13.el10/pg`. Из защищённого staging-каталога
 соответствующего узла выполните:
 
 ```sh
 sudo install -m 0640 -o root -g mmdb-preview config.json ca.pem node.pem /etc/mmdb-preview/
 sudo install -m 0600 -o mmdb-preview -g mmdb-preview node.key bootstrap-password /etc/mmdb-preview/
-sudo runuser -u mmdb-preview -- /opt/mmdb-p13/0.1.0-0.5.p13.el10/bin/mmdbctl cluster validate /etc/mmdb-preview/config.json
+sudo runuser -u mmdb-preview -- /opt/mmdb-p13/0.1.0-0.6.p13.el10/bin/mmdbctl cluster validate /etc/mmdb-preview/config.json
 sudo runuser -u mmdb-preview -- sh -c '
   MMDB_BOOTSTRAP_PASSWORD=$(cat /etc/mmdb-preview/bootstrap-password) || exit 1
   export MMDB_BOOTSTRAP_PASSWORD
-  exec /opt/mmdb-p13/0.1.0-0.5.p13.el10/bin/mmdbctl cluster bootstrap /etc/mmdb-preview/config.json
+  exec /opt/mmdb-p13/0.1.0-0.6.p13.el10/bin/mmdbctl cluster bootstrap /etc/mmdb-preview/config.json
 '
-sudo runuser -u mmdb-preview -- /opt/mmdb-p13/0.1.0-0.5.p13.el10/bin/mmdbctl cluster run /etc/mmdb-preview/config.json
+sudo runuser -u mmdb-preview -- /opt/mmdb-p13/0.1.0-0.6.p13.el10/bin/mmdbctl cluster run /etc/mmdb-preview/config.json
 ```
 
 В следующих примерах выполняйте административные команды и psql от имени
@@ -234,7 +276,7 @@ sudo runuser -u mmdb-preview -- /opt/mmdb-p13/0.1.0-0.5.p13.el10/bin/mmdbctl clu
 в `/etc/mmdb-preview/config.json`. В шагах с несколькими узлами используйте
 соответствующий локальный config и member ID.
 
-Запускайте runtime на всех трёх узлах. Bootstrap выполняется один раз для нового кластера. В отдельной сессии проверяйте `mmdbctl cluster status "$CONFIG"`, quorum, membership и локальную `Eligible=true`. PostgreSQL слушает loopback; используйте SQL-клиент локально или через SSH.
+Запускайте runtime на всех трёх узлах. Bootstrap выполняется один раз для нового кластера. В отдельной сессии проверяйте `mmdbctl cluster status "$CONFIG"`, quorum, membership и локальную `Eligible=true`. PostgreSQL слушает loopback; используйте SQL-клиент локально.
 
 ### Первичная подготовка archive и активация
 
@@ -256,7 +298,7 @@ mmdbctl cluster run "$CONFIG"
 
 ```sh
 PGPASSFILE=/var/lib/mmdb-preview/state/client.pgpass \
-  /opt/mmdb-p13/0.1.0-0.5.p13.el10/pg/bin/psql -X -v VERBOSITY=verbose \
+  /opt/mmdb-p13/0.1.0-0.6.p13.el10/pg/bin/psql -X -v VERBOSITY=verbose \
   "host=127.0.0.1 port=56431 dbname=probe user=mmdb_user sslmode=require"
 ```
 
@@ -280,7 +322,7 @@ Systemd создаёт частные `/run/mmdb` и `/var/lib/mmdb`. При н�
 и её фактическую конфигурацию. Команды выполняет оператор:
 
 ```sh
-test -L /etc/mmdb/active || sudo ln -s /opt/mmdb-p13/0.1.0-0.5.p13.el10 /etc/mmdb/active
+test -L /etc/mmdb/active || sudo ln -s /opt/mmdb-p13/0.1.0-0.6.p13.el10 /etc/mmdb/active
 sudo install -m 0640 -o root -g mmdb-preview /etc/mmdb-preview/config.json /etc/mmdb/config.json
 sudo systemctl daemon-reload
 sudo systemctl enable mmdb
@@ -375,7 +417,7 @@ sudo python3 packaging/rpm/test-package.py --runtime PATH_TO_RUNTIME_RPM \
 Для проверки unit и lifecycle после подготовки отдельного стенда:
 
 ```sh
-packaging/systemd/verify-unit.sh /opt/mmdb-p13/0.1.0-0.5.p13.el10 .build/unit-verify
+packaging/systemd/verify-unit.sh /opt/mmdb-p13/0.1.0-0.6.p13.el10 .build/unit-verify
 sudo packaging/systemd/native-check.sh
 ```
 

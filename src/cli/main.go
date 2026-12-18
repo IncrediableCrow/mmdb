@@ -39,7 +39,7 @@ func main() {
 				os.Exit(1)
 			}
 			return
-		case "init", "init-agent", "status", "health", "nodes":
+		case "init", "init-agent", "status", "health", "nodes", "add", "remove", "replace":
 			exe, err := os.Executable()
 			if err == nil {
 				exe, err = filepath.EvalSymlinks(exe)
@@ -50,7 +50,8 @@ func main() {
 			}
 			path := filepath.Join(filepath.Dir(filepath.Dir(exe)), "libexec", "initialize.py")
 			// Exec сохраняет lifecycle управляющей команды и доставку сигналов.
-			if err := syscall.Exec("/usr/bin/python3", append([]string{"python3", path}, os.Args[1:]...), os.Environ()); err != nil {
+			// Versioned installation остаётся immutable при импорте Python modules.
+			if err := syscall.Exec("/usr/bin/python3", append([]string{"python3", "-B", path}, os.Args[1:]...), os.Environ()); err != nil {
 				fmt.Fprintln(os.Stderr, err)
 				os.Exit(1)
 			}

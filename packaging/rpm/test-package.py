@@ -124,8 +124,15 @@ def main(args):
         assert defaults['peer_port']==57431 and defaults['postgres_port']==56431
         init_before=init_config.read_bytes()
         init_stat=init_config.stat()
-    elif any(release in versions[0] for release in ('0.4.p13','0.5.p13')):
+    elif any(release in versions[0] for release in ('0.4.p13','0.5.p13','0.6.p13')):
         raise RuntimeError('отсутствует initialization payload')
+    if (prefix/'libexec/membership.py').is_file():
+        # Root CLI импортирует membership, но не должен создавать unmanaged
+        # bytecode в versioned installation prefix.
+        refusal=sp.run([str(prefix/'bin/mmdbctl'),'add','127.0.0.14','--config',str(init_config),'--json'],capture_output=True,text=True,timeout=20)
+        assert refusal.returncode!=0 and 'три voters' in refusal.stdout,refusal.stdout+refusal.stderr
+        assert not list((prefix/'libexec').rglob('__pycache__')), 'Python bytecode изменил installation prefix'
+        print('Management CLI immutable prefix PASS',flush=True)
     started=time.monotonic()
     run([REPO/'packaging/systemd/verify-unit.sh',prefix,work/'unit-verify-root'])
     print(json.dumps(dict(control='S01-installed-unit',seconds=round(time.monotonic()-started,3),status='PASS')),flush=True)
@@ -158,12 +165,17 @@ def main(args):
     if args.initialization:
         initialization_root.parent.mkdir(parents=True,exist_ok=True)
         controls=['--direct'] if args.direct_init else []
+        if args.native_init:controls.extend(['--native','--existing-certs','--no-ssh-path'])
+        if args.init_fqdn_suffix:controls.extend(['--fqdn-suffix',args.init_fqdn_suffix])
+        if args.init_replacement:controls.append('--replacement')
+        if args.init_replacement_unavailable:controls.append('--replacement-unavailable')
+        if args.init_replacement_interrupt:controls.append('--replacement-interrupt')
         if args.init_interrupt:controls.append('--interrupt')
         if args.init_recovery:controls.append('--recovery')
         if args.init_retention:controls.append('--retention')
         sp.run([sys.executable,'-B',REPO/'packaging/bootstrap/test-initialization.py',
                 '--prefix',prefix,'--work',initialization_root,'--port',str(args.port_base+100),
-                '--initiator','3',*controls],check=True)
+                '--initiator',str(args.init_initiator),*controls],check=True)
     data_root=root/'var/lib/mmdb-p13-test';data_root.mkdir(parents=True,mode=0o700)
     os.chown(data_root,account.pw_uid,account.pw_gid)
     config=root/'etc/mmdb-p13-test';config.mkdir(parents=True)
@@ -226,6 +238,12 @@ if __name__=='__main__':
     p.add_argument('--runtime',required=True);p.add_argument('--devel',required=True);p.add_argument('--work',required=True);p.add_argument('--diagnostic-fakeowner',action='store_true');p.add_argument('--cluster',action='store_true');p.add_argument('--lifecycle',action='store_true');p.add_argument('--port-base',type=int,default=37500)
     p.add_argument('--initialization',action='store_true')
     p.add_argument('--direct-init',action='store_true')
+    p.add_argument('--native-init',action='store_true')
+    p.add_argument('--init-fqdn-suffix')
+    p.add_argument('--init-initiator',type=int,choices=(1,2,3),default=3)
+    p.add_argument('--init-replacement',action='store_true')
+    p.add_argument('--init-replacement-unavailable',action='store_true')
+    p.add_argument('--init-replacement-interrupt',action='store_true')
     p.add_argument('--init-interrupt',action='store_true')
     p.add_argument('--init-recovery',action='store_true')
     p.add_argument('--init-retention',action='store_true')
