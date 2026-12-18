@@ -1,0 +1,214 @@
+--- a/transparent_trial.h
++++ b/transparent_trial.h
+@@ -139,6 +139,40 @@
+ 	readiness_fd = -1;
+ }
+ 
++#if MMDB_HOOK_ABI >= 5
++static bool p122a_exact;
++
++/* Пауза работает только при явном выборе фазы и наличии файла стенда. */
++static void
++p122a_pause(const char *phase)
++{
++	char path[MAXPGPATH];
++	char reached[MAXPGPATH];
++	TimestampTz until;
++	int fd;
++
++	if (!p122a_exact || !application_name || strcmp(application_name, phase))
++		return;
++	if (snprintf(path, sizeof(path), "%s/%s.hold", DataDir, phase) >= sizeof(path) ||
++		snprintf(reached, sizeof(reached), "%s/%s.reached", DataDir, phase) >= sizeof(reached) ||
++		access(path, F_OK) != 0)
++		return;
++	fd = open(reached, O_WRONLY | O_CLOEXEC | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
++	if (fd < 0)
++		ereport(ERROR, (errmsg("MMDB G1: не удалось отметить границу проверки")));
++	close(fd);
++	until = GetCurrentTimestamp() + INT64CONST(20000000);
++	while (access(path, F_OK) == 0)
++	{
++		CHECK_FOR_INTERRUPTS();
++		if (GetCurrentTimestamp() >= until)
++			ereport(ERROR, (errcode(ERRCODE_QUERY_CANCELED),
++							errmsg("MMDB G1: истекла пауза стенда")));
++		pg_usleep(10000L);
++	}
++}
++#endif
++
+ static bool
+ p101_read_barrier(LocalReadiness *e, TimestampTz deadline)
+ {
+@@ -149,6 +183,10 @@
+ 
+ 	if (!adapter_readiness(e))
+ 		return false;
++#if MMDB_HOOK_ABI >= 5
++	if (p122a_exact)
++		p101_close_readiness();
++#endif
+ 	PG_TRY();
+ 	{
+ 		length = snprintf(request, sizeof(request), "P9/1 READ %s %s %032d " UINT64_FORMAT " %s\n",
+@@ -217,7 +255,12 @@
+ 		}
+ 		PG_END_TRY();
+ 		if (ready)
++		{
++#if MMDB_HOOK_ABI >= 5
++			p122a_pause("p122a-before-snapshot");
++#endif
+ 			return;
++		}
+ 		CHECK_FOR_INTERRUPTS();
+ 		if (GetCurrentTimestamp() >= deadline)
+ 			ereport(ERROR, (errcode(ERRCODE_CANNOT_CONNECT_NOW),
+@@ -226,10 +269,61 @@
+ 	}
+ }
+ 
++#if MMDB_HOOK_ABI >= 5
++static void
++p122a_tuple_change(Relation rel, CmdType operation, bool deleted)
++{
++	if (p122a_exact && adapter_managed() &&
++		p6_relation_id(RelationGetRelationName(rel)))
++		ereport(ERROR, (errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
++						errmsg("MMDB: повторная проверка tuple вне доказанного снимка"),
++						errdetail("operation=%d deleted=%d", operation, deleted)));
++}
++
++/* Сохраняем IPC текущей попытки. Read barrier использует отдельное соединение. */
++static bool
++p122a_read_barrier(LocalReadiness *e, TimestampTz deadline)
++{
++	int attempt_fd = adapter_fd;
++	LocalReadiness after;
++	volatile bool ready = false;
++
++	adapter_fd = -1;
++	PG_TRY();
++	{
++		if (p101_read_barrier(e, deadline))
++		{
++			p101_close_readiness();
++			ready = adapter_readiness(&after) &&
++				e->member == after.member && e->epoch == after.epoch &&
++				e->floor == after.floor && e->recovery == after.recovery &&
++				(attempt_fd < 0 || !begun ||
++				 (e->member == transaction.member && e->epoch == transaction.epoch &&
++				  strcmp(e->generation, transaction.generation) == 0)) &&
++				strcmp(e->generation, after.generation) == 0;
++		}
++	}
++	PG_FINALLY();
++	{
++		adapter_fd = attempt_fd;
++		p101_close_readiness();
++	}
++	PG_END_TRY();
++	return ready;
++}
++#endif
++
+ static bool
+ p101_managed_plan(QueryDesc *query)
+ {
+-	if (query->operation != CMD_SELECT || !adapter_managed())
++	if (!adapter_managed())
++		return false;
++	if (query->operation != CMD_SELECT
++#if MMDB_HOOK_ABI >= 5
++		&& !(p122a_exact && (query->operation == CMD_INSERT ||
++							query->operation == CMD_UPDATE || query->operation == CMD_DELETE))
++#endif
++		)
+ 		return false;
+ 	foreach_ptr(RangeTblEntry, entry, query->plannedstmt->rtable)
+ 		if (entry->rtekind == RTE_RELATION)
+@@ -248,6 +342,10 @@
+ 	return false;
+ }
+ 
++#if MMDB_HOOK_ABI >= 5
++static int64 p122a_snapshot_cut = -1;
++#endif
++
+ static bool
+ p101_snapshot_covers(Snapshot snapshot, const LocalReadiness *e)
+ {
+@@ -265,12 +363,30 @@
+ 	slot = table_slot_create(rel, NULL);
++#if MMDB_HOOK_ABI >= 5
++	p122a_snapshot_cut = -1;
++#endif
+ 	if (table_scan_getnextslot(scan, ForwardScanDirection, slot))
+ 	{
++		int64 prefix;
++
+ 		slot_getallattrs(slot);
++		prefix = slot->tts_isnull[6] ? -1 : DatumGetInt64(slot->tts_values[6]);
++#if MMDB_HOOK_ABI >= 5
++		if (p122a_exact)
++			elog(LOG, "MMDB G1: snapshot=" INT64_FORMAT " floor=" UINT64_FORMAT
++				 " member=" UINT64_FORMAT " epoch=" UINT64_FORMAT " guard=" UINT64_FORMAT " generation=%s",
++				 prefix, e->floor, e->member, e->epoch, e->recovery, e->generation);
++#endif
+ 		if (!slot->tts_isnull[3] && !slot->tts_isnull[4] && !slot->tts_isnull[5] && !slot->tts_isnull[6])
+ 			valid = DatumGetInt64(slot->tts_values[3]) == e->member &&
+ 				DatumGetInt64(slot->tts_values[4]) == e->epoch &&
+-				!strcmp(TextDatumGetCString(slot->tts_values[5]), e->generation) &&
+-				DatumGetInt64(slot->tts_values[6]) >= e->floor;
++				!strcmp(TextDatumGetCString(slot->tts_values[5]), e->generation) && prefix >= 0;
+ 		valid = valid && !table_scan_getnextslot(scan, ForwardScanDirection, slot);
++#if MMDB_HOOK_ABI >= 5
++		if (valid && p122a_exact)
++			p122a_snapshot_cut = prefix;
++		valid = valid && (p122a_exact ? (uint64) prefix == e->floor : (uint64) prefix >= e->floor);
++#else
++		valid = valid && (uint64) prefix >= e->floor;
++#endif
+ 	}
+ 	ExecDropSingleTupleTableSlot(slot);
+@@ -295,6 +411,25 @@
+ {
+ 	LocalReadiness e;
+ 
++#if MMDB_HOOK_ABI >= 5
++	if (p122a_exact && p101_read_trial && p101_managed_plan(query))
++	{
++		if (XactIsoLevel != XACT_READ_COMMITTED || !p6_search_path())
++			p6_reject("несовместимый контекст чтения");
++		p122a_pause("p122a-after-snapshot");
++		if (!IsMVCCSnapshot(query->snapshot) ||
++			!p122a_read_barrier(&e, GetCurrentTimestamp() + INT64CONST(3000000)) ||
++			!p101_snapshot_covers(query->snapshot, &e))
++			ereport(ERROR, (errcode(ERRCODE_CANNOT_CONNECT_NOW),
++							errmsg("MMDB: снимок не соответствует exact RELEASE")));
++		/* Частичный Execute не входит в квалифицируемый профиль G1. */
++		if (count != 0)
++			p6_reject("частичный Execute недоступен в экспериментальном профиле");
++		p122a_pause("p122a-after-proof");
++		p101_run_next(query, direction, count);
++		return;
++	}
++#endif
+ 	if (!p101_read_trial || !p101_managed_plan(query) || (adapter_fd >= 0 && begun))
+ 	{
+ 		p101_run_next(query, direction, count);
+--- a/transaction_adapter.h
++++ b/transaction_adapter.h
+@@ -585,6 +585,11 @@
+ 		DefineCustomBoolVariable("mmdb.read_trial", "Изолированный профиль чтения P10.1.", NULL,
+ 								 &p101_read_trial, false, PGC_POSTMASTER, 0, NULL, NULL, NULL);
+ 		mmdb_extended_hook = p91_extended;
++		#if MMDB_HOOK_ABI >= 5
++		DefineCustomBoolVariable("mmdb.p122a_exact", "Изолированные проверки G1.", NULL,
++								 &p122a_exact, false, PGC_POSTMASTER, 0, NULL, NULL, NULL);
++		mmdb_tuple_change_hook = p122a_tuple_change;
++#endif
+ 		p101_previous_run = ExecutorRun_hook;
+ 		ExecutorRun_hook = p101_executor_run;
+ #else

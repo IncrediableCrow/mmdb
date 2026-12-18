@@ -1,0 +1,157 @@
+--- a/transaction_adapter.h
++++ b/transaction_adapter.h
+@@ -22,6 +22,17 @@
+ static char *adapter_socket;
+ static int adapter_fd = -1;
+ static int readiness_fd = -1;
++#if MMDB_HOOK_ABI >= 5 && MMDB_TRANSPARENT_TRIAL
++#define MMDB_P122D_EXECUTION_HOOK 1
++static bool p122d_speculative;
++static bool p122e_commit;
++static void p122e_prepare(void);
++static void p122e_start_capture(void);
++static int p122d_fd = -1;
++static bool p122d_abort_seen;
++static FullTransactionId p122d_xid;
++static void p122d_open(void);
++#endif
+ static bool begun;
+ typedef struct P5TransactionContext
+ {
+@@ -103,6 +114,35 @@
+ static void
+ adapter_xact(XactEvent event, void *arg)
+ {
++#if MMDB_HOOK_ABI >= 5 && MMDB_TRANSPARENT_TRIAL
++	if (p122d_fd >= 0)
++	{
++		if (event == XACT_EVENT_PRE_COMMIT)
++  {
++   if (!p122e_commit)
++    ereport(ERROR, (errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
++           errmsg("MMDB execution: эксперимент допускает только ROLLBACK")));
++   p122e_prepare();
++   return;
++  }
++  if (event == XACT_EVENT_COMMIT && p122e_commit && origin_phase == ORIGIN_LOCAL_PENDING)
++  {
++   /* COMPLETE отправит frontend hook после освобождения locks. */
++   p9_completed = transaction;
++   p9_completion_fd = adapter_fd;
++   adapter_fd = p122d_fd = -1;
++   p122d_xid = InvalidFullTransactionId;
++  }
++		if (event == XACT_EVENT_ABORT &&
++			FullTransactionIdEquals(p122d_xid, GetTopFullTransactionIdIfAny()))
++		{
++			p122d_abort_seen = true;
++			/* Socket принадлежит post-lock callback даже после ошибки pre-WAL. */
++			if (adapter_fd == p122d_fd)
++				adapter_fd = -1;
++		}
++	}
++#endif
+ 	#if MMDB_ORIGIN_TRIAL && MMDB_HOOK_ABI >= 2
+ 	if (event == XACT_EVENT_PRE_COMMIT && origin_phase != ORIGIN_OFF)
+ 	{
+@@ -423,6 +463,15 @@
+ static void
+ adapter_begin_attempt(void)
+ {
++#if MMDB_HOOK_ABI >= 5 && MMDB_TRANSPARENT_TRIAL
++	if (p122d_speculative)
++	{
++		p122d_open();
++		if (IsTransactionState() && !FullTransactionIdIsValid(p122d_xid))
++			p122d_xid = GetTopFullTransactionId();
++		return;
++	}
++#endif
+ 	PG_TRY();
+ 	{
+ 		adapter_admit();
+@@ -489,6 +538,17 @@
+ {
+ 	LOCKTAG tag;
+ 
++#if MMDB_HOOK_ABI >= 5 && MMDB_TRANSPARENT_TRIAL
++	if (p122d_fd >= 0 && !FullTransactionIdIsValid(p122d_xid))
++		p122d_xid = GetTopFullTransactionId();
++ if (p122d_fd >= 0 && p122e_commit)
++ {
++  p122e_start_capture();
++  p6_check_target();
++  p101_lock_read_target();
++  return;
++ }
++#endif
+ 	if (adapter_fd < 0)
+ 	{
+ #if MMDB_TRANSPARENT_TRIAL
+@@ -594,6 +654,11 @@
+ 		#if MMDB_HOOK_ABI >= 5
+ 		DefineCustomBoolVariable("mmdb.p122a_exact", "Изолированные проверки G1.", NULL,
+ 								 &p122a_exact, false, PGC_POSTMASTER, 0, NULL, NULL, NULL);
++		DefineCustomBoolVariable("mmdb.p122d_execution", "Изолированный rollback-only execution.", NULL,
++								 &p122d_speculative, false, PGC_POSTMASTER, 0, NULL, NULL, NULL);
++  DefineCustomBoolVariable("mmdb.p122e_commit", "Изолированный split-floor COMMIT.", NULL,
++    &p122e_commit, false, PGC_POSTMASTER, 0, NULL, NULL, NULL);
++		RegisterResourceReleaseCallback(p122d_after_abort, NULL);
+ 		mmdb_tuple_change_hook = p122a_tuple_change;
+ #endif
+ 		p101_previous_run = ExecutorRun_hook;
+--- a/transparent_trial.h
++++ b/transparent_trial.h
+@@ -366,6 +366,13 @@
+ }
+ #endif
+ 
++#if MMDB_HOOK_ABI >= 5
++static LocalReadiness p122d_origin;
++static unsigned int p122d_domain;
++static uint64 p122d_allocation, p122d_runtime;
++#include "execution_trial.h"
++#endif
++
+ static bool
+ p101_managed_plan(QueryDesc *query)
+ {
+@@ -481,13 +488,37 @@
+ 		if (XactIsoLevel != XACT_READ_COMMITTED || !p6_search_path())
+ 			p6_reject("несовместимый контекст чтения");
+ 		p122a_pause("p122a-after-snapshot");
+-		if (!p122b_snapshot_authority(query->snapshot))
++		if (!(p122d_fd >= 0 ? p122d_snapshot(query) : p122b_snapshot_authority(query->snapshot)))
+ 			ereport(ERROR, (errcode(ERRCODE_CANNOT_CONNECT_NOW),
+ 							errmsg("MMDB: снимок не соответствует exact RELEASE")));
+ 		/* Частичный Execute не входит в квалифицируемый профиль G1. */
+ 		if (count != 0)
+ 			p6_reject("частичный Execute недоступен в экспериментальном профиле");
+ 		p122a_pause("p122a-after-proof");
++		if (p122e_commit && p122d_fd >= 0 && query->operation != CMD_SELECT)
++		{
++			P6WriteSet *collector = writeset;
++			uint64 captured = collector->count;
++
++			if (p122e_fixture_without_capture())
++			{
++				writeset = NULL;
++				PG_TRY();
++				{
++					p101_run_next(query, direction, count);
++				}
++				PG_FINALLY();
++				{
++					writeset = collector;
++				}
++				PG_END_TRY();
++			}
++			else
++				p101_run_next(query, direction, count);
++			if (query->estate->es_processed != collector->count - captured)
++				p6_reject("результат DML не соответствует захваченному MWS");
++			return;
++		}
+ 		p101_run_next(query, direction, count);
+ 		return;
+ 	}

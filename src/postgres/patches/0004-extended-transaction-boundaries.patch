@@ -1,0 +1,80 @@
+--- a/src/backend/tcop/postgres.c
++++ b/src/backend/tcop/postgres.c
+@@ -180,7 +180,8 @@
+ static void bind_param_error_callback(void *arg);
+ void (*mmdb_frontend_hook)(int, const char *) = NULL;
+ void (*mmdb_started_hook)(void) = NULL;
+-void (*mmdb_simple_complete_hook)(void) = NULL;
++void (*mmdb_transaction_complete_hook)(void) = NULL;
++void (*mmdb_extended_hook)(int, const RawStmt *, const Oid *, int) = NULL;
+ 
+ static void start_xact_command(void);
+ static void finish_xact_command(void);
+@@ -1302,8 +1303,8 @@
+ 				EndImplicitTransactionBlock();
+ 			finish_xact_command();
+ 			/* Граница после освобождения SQL locks и до выдачи command tag. */
+-			if (mmdb_simple_complete_hook && !use_implicit_block)
+-				mmdb_simple_complete_hook();
++			if (mmdb_transaction_complete_hook && !use_implicit_block)
++				mmdb_transaction_complete_hook();
+ 		}
+ 		else if (IsA(parsetree->stmt, TransactionStmt))
+ 		{
+@@ -1503,6 +1504,9 @@
+ 					 errmsg("current transaction is aborted, "
+ 							"commands ignored until end of transaction block"),
+ 					 errdetail_abort()));
++
++		if (mmdb_extended_hook)
++			mmdb_extended_hook(PqMsg_Parse, raw_parse_tree, paramTypes, numParams);
+ 
+ 		/*
+ 		 * Create the CachedPlanSource before we do parse analysis, since it
+@@ -1709,6 +1713,8 @@
+ 	 * we are already in one.  This also arms the statement timeout if
+ 	 * necessary.
+ 	 */
++	if (mmdb_extended_hook)
++		mmdb_extended_hook(PqMsg_Bind, psrc->raw_parse_tree, psrc->param_types, psrc->num_params);
+ 	start_xact_command();
+ 
+ 	/* Switch back to message context */
+@@ -2303,6 +2309,8 @@
+ 			 * pipeline immediate-commit statements.
+ 			 */
+ 			finish_xact_command();
++			if (mmdb_transaction_complete_hook)
++				mmdb_transaction_complete_hook();
+ 
+ 			/*
+ 			 * These commands typically don't have any parameters, and even if
+@@ -4987,6 +4995,8 @@
+ 				 */
+ 				EndImplicitTransactionBlock();
+ 				finish_xact_command();
++				if (mmdb_transaction_complete_hook)
++					mmdb_transaction_complete_hook();
+ 				valgrind_report_error_query("SYNC message");
+ 				send_ready_for_query = true;
+ 				break;
+--- a/src/include/access/mmdb_hooks.h
++++ b/src/include/access/mmdb_hooks.h
+@@ -4,12 +4,15 @@
+ #include "access/transam.h"
+ 
+ #include "executor/tuptable.h"
++#include "nodes/parsenodes.h"
+ 
+-#define MMDB_CORE_HOOK_ABI 3
++#define MMDB_CORE_HOOK_ABI 4
+ 
+ extern PGDLLIMPORT void (*mmdb_frontend_hook)(int message, const char *query);
+ extern PGDLLIMPORT void (*mmdb_started_hook)(void);
+-extern PGDLLIMPORT void (*mmdb_simple_complete_hook)(void);
++extern PGDLLIMPORT void (*mmdb_transaction_complete_hook)(void);
++extern PGDLLIMPORT void (*mmdb_extended_hook)(int message, const RawStmt *raw,
++											 const Oid *types, int ntypes);
+ extern PGDLLIMPORT void (*mmdb_pre_wal_hook)(FullTransactionId xid);
+ 
+ struct RelationData;

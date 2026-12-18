@@ -1,0 +1,171 @@
+{
+  "mmdb_version": "0.1.0-dev",
+  "stage": "P6",
+  "postgres": {
+    "version": "18.4",
+    "revision": "release archive v18.4",
+    "url": "https://ftp.postgresql.org/pub/source/v18.4/postgresql-18.4.tar.bz2",
+    "sha256": "81a81ec695fb0c7901407defaa1d2f7973617154cf27ba74e3a7ab8e64436094",
+    "patch_set": "none",
+    "abi": 1,
+    "configure": [
+      "--enable-cassert",
+      "--without-icu",
+      "--without-readline",
+      "--without-zlib"
+    ]
+  },
+  "protocol": 1,
+  "go": "1.26.4",
+  "compiler": "GCC 14",
+  "raft": "go.etcd.io/raft/v3 v3.7.0",
+  "bbolt": "go.etcd.io/bbolt v1.4.3",
+  "targets": [
+    "linux/arm64",
+    "linux/amd64"
+  ],
+  "postgres_p5": {
+    "patch_set": "p5-core-1",
+    "hook_abi": 1,
+    "series": [
+      {
+        "file": "0001-transaction-boundaries.patch",
+        "sha256": "1eab4ce64bbe80204c5f50709502073dcada5bb4125171d0bca7b7eb530fd726"
+      }
+    ],
+    "files": {
+      "src/backend/access/transam/xact.c": "91245389b03f5583ff909c6fee6838fbb16d9eecd67ca3a568ae30251bc758df",
+      "src/backend/tcop/postgres.c": "c57359fece88d04cae88c856afa8dcb99218c16af579d2e74c0045f9497f913c",
+      "src/include/access/mmdb_hooks.h": "5a2ba16e6766f15b1712adf2c91c5ad20ec11c8918f6d8bfc620fa43d153cc13"
+    }
+  },
+  "postgres_p6": {
+    "patch_set": "p6-core-1",
+    "hook_abi": 2,
+    "series": [
+      {
+        "file": "0001-transaction-boundaries.patch",
+        "sha256": "1eab4ce64bbe80204c5f50709502073dcada5bb4125171d0bca7b7eb530fd726"
+      },
+      {
+        "file": "0002-row-collection.patch",
+        "sha256": "0122d291116cfcfd7fe8b5e3e499f411882274a4c4e040f06dbee5222639e0fa"
+      }
+    ],
+    "files": {
+      "src/backend/access/transam/xact.c": "91245389b03f5583ff909c6fee6838fbb16d9eecd67ca3a568ae30251bc758df",
+      "src/backend/tcop/postgres.c": "c57359fece88d04cae88c856afa8dcb99218c16af579d2e74c0045f9497f913c",
+      "src/include/access/mmdb_hooks.h": "933f0da5de1de3bff8d932c5bbbeefaf798920e387afd550c923d9bb4eaccdbc",
+      "src/backend/executor/nodeModifyTable.c": "d597db5c9c4759054d8307f13c582e4bb08e381eaa154b998a9ee94af793c8a8"
+    }
+  },
+  "postgres_p9": {
+    "patch_set": "p9-core-1",
+    "hook_abi": 3,
+    "series": [
+      {
+        "file": "0001-transaction-boundaries.patch",
+        "sha256": "1eab4ce64bbe80204c5f50709502073dcada5bb4125171d0bca7b7eb530fd726"
+      },
+      {
+        "file": "0002-row-collection.patch",
+        "sha256": "0122d291116cfcfd7fe8b5e3e499f411882274a4c4e040f06dbee5222639e0fa"
+      },
+      {
+        "file": "0003-simple-command-completion.patch",
+        "sha256": "e8193055c65894d0c5f98966c3c3e89aa122cfb4521806fc1e4ba79992137fe3"
+      }
+    ],
+    "files": {
+      "src/backend/access/transam/xact.c": "91245389b03f5583ff909c6fee6838fbb16d9eecd67ca3a568ae30251bc758df",
+      "src/backend/tcop/postgres.c": "016f4c41aa8353f66d0a917bd20409d9252ed8b65f2217f247219f01dc13a7e2",
+      "src/include/access/mmdb_hooks.h": "e172b12cc3e198a47838c8340565d1706cf6c254a37dc248c19e8aa57d6a468b",
+      "src/backend/executor/nodeModifyTable.c": "d597db5c9c4759054d8307f13c582e4bb08e381eaa154b998a9ee94af793c8a8"
+    }
+  },
+  "postgres_p91": {
+    "patch_set": "p91-core-1",
+    "hook_abi": 4,
+    "series": [
+      {
+        "file": "0001-transaction-boundaries.patch",
+        "sha256": "1eab4ce64bbe80204c5f50709502073dcada5bb4125171d0bca7b7eb530fd726"
+      },
+      {
+        "file": "0002-row-collection.patch",
+        "sha256": "0122d291116cfcfd7fe8b5e3e499f411882274a4c4e040f06dbee5222639e0fa"
+      },
+      {
+        "file": "0003-simple-command-completion.patch",
+        "sha256": "e8193055c65894d0c5f98966c3c3e89aa122cfb4521806fc1e4ba79992137fe3"
+      },
+      {
+        "file": "0004-extended-transaction-boundaries.patch",
+        "sha256": "d7a4ac6329c2e3df68e1c60710f66b1dca8290fad2ccc2ad41aa346633622a5f"
+      }
+    ],
+    "files": {
+      "src/backend/access/transam/xact.c": "91245389b03f5583ff909c6fee6838fbb16d9eecd67ca3a568ae30251bc758df",
+      "src/backend/tcop/postgres.c": "4462f3fe11047800262ea4b128f82b7e0d22d702b9acb54c40a3fbbe261356e6",
+      "src/include/access/mmdb_hooks.h": "3bf0b112b51d61d04bd85ea16f332db647f24bddbaae3a111decdfc023ef026f",
+      "src/backend/executor/nodeModifyTable.c": "d597db5c9c4759054d8307f13c582e4bb08e381eaa154b998a9ee94af793c8a8"
+    }
+  },
+  "postgres_p122a": {
+    "patch_set": "p122a-core-1",
+    "hook_abi": 5,
+    "series": [
+      {
+        "file": "0001-transaction-boundaries.patch",
+        "sha256": "1eab4ce64bbe80204c5f50709502073dcada5bb4125171d0bca7b7eb530fd726"
+      },
+      {
+        "file": "0002-row-collection.patch",
+        "sha256": "0122d291116cfcfd7fe8b5e3e499f411882274a4c4e040f06dbee5222639e0fa"
+      },
+      {
+        "file": "0003-simple-command-completion.patch",
+        "sha256": "e8193055c65894d0c5f98966c3c3e89aa122cfb4521806fc1e4ba79992137fe3"
+      },
+      {
+        "file": "0004-extended-transaction-boundaries.patch",
+        "sha256": "d7a4ac6329c2e3df68e1c60710f66b1dca8290fad2ccc2ad41aa346633622a5f"
+      },
+      {
+        "file": "0005-exact-snapshot-epq.patch",
+        "sha256": "85b7f453f9d71a951884be78ed7b178affa2e2426e69b557b4a24561b9bbf6e2"
+      }
+    ],
+    "files": {
+      "src/backend/access/transam/xact.c": "91245389b03f5583ff909c6fee6838fbb16d9eecd67ca3a568ae30251bc758df",
+      "src/backend/tcop/postgres.c": "4462f3fe11047800262ea4b128f82b7e0d22d702b9acb54c40a3fbbe261356e6",
+      "src/include/access/mmdb_hooks.h": "dc8392dce3999a38dbb7badb13c74f69e680d69c6c31272bce2747adba99e50a",
+      "src/backend/executor/nodeModifyTable.c": "b2471d7b1137f5610dae8e024aab53bfe3d22606d59b50ac8cb1b139f2902df5"
+    },
+    "extension_series": [
+      {
+        "file": "src/postgres/extension/patches/0001-exact-snapshot.patch",
+        "sha256": "f4075a1fdfa4b4e17529b8aeed4ed8d7477d76919a657e9d6d58d658fbaaa0d2"
+      },
+      {
+        "file": "src/postgres/extension/patches/0002-read-authority.patch",
+        "sha256": "633fe2011478511264d6706b2a1b41f15907882fc82b674f7e7e1bea57847183"
+      },
+      {
+        "file": "src/postgres/extension/patches/0003-execution.patch",
+        "sha256": "7bbf65f91ef308da28939c366e4668363a95daf20f186ac5c8c6a4c2d43f6f8e"
+      }
+    ],
+    "extension_files": {
+      "mmdb.c": "4fa95e9e630ead223cffd3b326954ef1d91719961a99dee693edaddbd0f2e028",
+      "transaction_adapter.h": "5ed546aad463796ab622716673df66b0fef2f3560df35b97cefaef1aac4f162e",
+      "writeset_collector.h": "576ffcd9da881c30f9afbec32b31cfb1cd7b4324300d6ca36cf0eded56e9df22",
+      "origin_commit.h": "4c0f4c3ad16745834aa865e4c4ef18c4c81b1473d1467df7ba83a492a56a08be",
+      "client_trial.h": "0d4085021fa1550ff2c5c39e86662b0192e441bf0fc0e64b0166c34dc1dd71af",
+      "transparent_trial.h": "3c3d103463b9015411628224d83692b4e29c5e5717e37984a97fd4987e7c5e0d",
+      "execution_trial.h": "2f7c5c4a7465d519c44b9a031ce464d8e2455ee8bd58088e4a01689c81da8acb",
+      "mmdb--1.sql": "36dc917733c5accfe2e9ca3c5ffbd4cab8a8a83e35897cc6f0950c498c62c372",
+      "mmdb.control": "67e2c153a5ca2e49495ea37fbd91dfa95e7f4d8d704e6b221630e209a7edd9d7"
+    }
+  }
+}

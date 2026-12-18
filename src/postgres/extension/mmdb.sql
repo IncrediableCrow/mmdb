@@ -1,0 +1,7 @@
+CREATE FUNCTION mmdb_build_info() RETURNS text
+AS 'MODULE_PATHNAME', 'mmdb_build_info'
+LANGUAGE C STABLE PARALLEL SAFE;
+
+CREATE FUNCTION mmdb_capabilities() RETURNS text
+AS 'MODULE_PATHNAME', 'mmdb_capabilities'
+LANGUAGE C STABLE PARALLEL SAFE;

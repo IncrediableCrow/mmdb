@@ -1,0 +1,67 @@
+--- a/src/include/access/mmdb_hooks.h
++++ b/src/include/access/mmdb_hooks.h
+@@ -6,7 +6,7 @@
+ #include "executor/tuptable.h"
+ #include "nodes/parsenodes.h"
+ 
+-#define MMDB_CORE_HOOK_ABI 4
++#define MMDB_CORE_HOOK_ABI 5
+ 
+ extern PGDLLIMPORT void (*mmdb_frontend_hook)(int message, const char *query);
+ extern PGDLLIMPORT void (*mmdb_started_hook)(void);
+@@ -20,4 +20,7 @@
+ extern PGDLLIMPORT void (*mmdb_row_hook)(struct RelationData *relation, CmdType operation,
+ 										 ItemPointer oldtid, TupleTableSlot *newslot);
+ 
++/* До перехода к новой версии или пропуска удалённой строки. */
++extern PGDLLIMPORT void (*mmdb_tuple_change_hook)(struct RelationData *relation, CmdType operation, bool deleted);
++
+ #endif
+--- a/src/backend/executor/nodeModifyTable.c
++++ b/src/backend/executor/nodeModifyTable.c
+@@ -135,6 +135,7 @@
+ 
+ 
+ void (*mmdb_row_hook)(Relation, CmdType, ItemPointer, TupleTableSlot *) = NULL;
++void (*mmdb_tuple_change_hook)(Relation, CmdType, bool) = NULL;
+ 
+ static void ExecBatchInsert(ModifyTableState *mtstate,
+ 							ResultRelInfo *resultRelInfo,
+@@ -1707,6 +1708,9 @@
+ 					TupleTableSlot *inputslot;
+ 					TupleTableSlot *epqslot;
+ 
++					if (mmdb_tuple_change_hook)
++						mmdb_tuple_change_hook(resultRelationDesc, CMD_DELETE, false);
++
+ 					if (IsolationUsesXactSnapshot())
+ 						ereport(ERROR,
+ 								(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+@@ -1797,6 +1801,8 @@
+ 				}
+ 
+ 			case TM_Deleted:
++				if (mmdb_tuple_change_hook)
++					mmdb_tuple_change_hook(resultRelationDesc, CMD_DELETE, true);
+ 				if (IsolationUsesXactSnapshot())
+ 					ereport(ERROR,
+ 							(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+@@ -2592,6 +2598,9 @@
+ 					TupleTableSlot *inputslot;
+ 					TupleTableSlot *epqslot;
+ 
++					if (mmdb_tuple_change_hook)
++						mmdb_tuple_change_hook(resultRelationDesc, CMD_UPDATE, false);
++
+ 					if (IsolationUsesXactSnapshot())
+ 						ereport(ERROR,
+ 								(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+@@ -2683,6 +2692,8 @@
+ 				break;
+ 
+ 			case TM_Deleted:
++				if (mmdb_tuple_change_hook)
++					mmdb_tuple_change_hook(resultRelationDesc, CMD_UPDATE, true);
+ 				if (IsolationUsesXactSnapshot())
+ 					ereport(ERROR,
+ 							(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),

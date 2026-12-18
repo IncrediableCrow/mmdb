@@ -1,0 +1,149 @@
+name: MMDB build and integration tests
+on:
+  push:
+    paths: ['.github/workflows/build-and-test.yml', 'Makefile', 'go.mod', 'go.sum', 'src/**', 'protocol/**', 'scripts/**', 'tests/**', 'README.md', 'THIRD_PARTY_NOTICES.md', 'licenses/**', 'packaging/**', 'src/postgres/extension/patches/**']
+  pull_request:
+    paths: ['.github/workflows/build-and-test.yml', 'Makefile', 'go.mod', 'go.sum', 'src/**', 'protocol/**', 'scripts/**', 'tests/**', 'README.md', 'THIRD_PARTY_NOTICES.md', 'licenses/**', 'packaging/**', 'src/postgres/extension/patches/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  foundation:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - run: GOFLAGS=-short make verify docs go test vet race
+      - run: go mod verify
+      - name: GCS, admission, replay и capacity fixtures
+        shell: bash
+        run: |
+          set -o pipefail
+          GOFLAGS=-short make gcs-test 2>&1 | tee gcs.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gcs
+          path: gcs.log
+
+  oracle-linux:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: [self-hosted, linux, ARM64, ol10]
+    env:
+      JOBS: 8
+      GOTOOLCHAIN: local
+      P1_PROFILE: ci
+    steps:
+      - uses: actions/checkout@v4
+      - name: Проверка OL10 и сборка
+        shell: bash
+        run: |
+          . /etc/os-release
+          test "$ID" = ol
+          test "${VERSION_ID%%.*}" = 10
+          make go
+          make clean
+          make smoke 2>&1 | tee postgres-build.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: postgres-ol10-aarch64
+          include-hidden-files: true
+          path: |
+            postgres-build.log
+            .build/ci/postgres-build.json
+            .build/ci/obj/config.log
+
+
+  persistent-storage:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - run: go mod verify
+      - name: Storage contract, restart, snapshots и длительные профили
+        shell: bash
+        run: |
+          set -o pipefail
+          make storage-test 2>&1 | tee storage.log
+          go test -count=2 -timeout=120s -v -run '^TestDistributedTransactionRetentionWorkload$' ./src/gcs/storage 2>&1 | tee admission.log
+          go test -race -count=1 -timeout=120s ./src/gcs/... 2>&1 | tee storage-race.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: storage
+          path: |
+            storage.log
+            storage-race.log
+            admission.log
+
+  postgres-core:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: [self-hosted, linux, ARM64, ol10]
+    env:
+      JOBS: 8
+      GOTOOLCHAIN: local
+      P1_PROFILE: ci
+      MMDB_POSTGRES_VARIANT: p5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Проверка patch series, сборка и ABI
+        shell: bash
+        run: |
+          set -o pipefail
+          make verify docs
+          make smoke 2>&1 | tee hooks-build.log
+      - name: PostgreSQL core, isolation и интеграция GCS
+        shell: bash
+        run: |
+          set -o pipefail
+          python3 tests/integration/postgres_regress.py .build/p5-ci 2>&1 | tee hooks-regress.log
+          python3 tests/integration/postgres_regress.py .build/p5-ci --preload 2>&1 | tee hooks-preload.log
+          python3 tests/integration/wal_probe.py .build/p5-ci/install 2>&1 | tee hooks-wal.log
+          MMDB_P5_PREFIX="$PWD/.build/p5-ci/install" go test -race -count=1 -v ./src/gcs/storage -run '^TestPatchedPostgreSQL' 2>&1 | tee hooks-integration.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hooks-ol10-aarch64
+          path: |
+            hooks-build.log
+            hooks-regress.log
+            hooks-preload.log
+            hooks-integration.log
+            hooks-wal.log
+
+  collector-core:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: [self-hosted, linux, ARM64, ol10]
+    env:
+      JOBS: 8
+      GOTOOLCHAIN: local
+      P1_PROFILE: ci
+      MMDB_POSTGRES_VARIANT: p6
+    steps:
+      - uses: actions/checkout@v4
+      - name: Сборка collector и extension ABI
+        run: make smoke
+      - name: Штатные PostgreSQL suites
+        run: |
+          python3 tests/integration/postgres_regress.py .build/p6-ci
+          python3 tests/integration/postgres_regress.py .build/p6-ci --preload
+      - name: Collector, эталон и production GCS
+        run: |
+          MMDB_P6_PREFIX="$PWD/.build/p6-ci/install" make collector-test
+
+      - name: Remote apply, локальный rollback и differential
+        run: MMDB_P6_PREFIX="$PWD/.build/p6-ci/install" make remote-apply-test
+      - name: Изолированный origin COMMIT
+        run: |
+          make origin-trial-extension
+          MMDB_P72_PREFIX="$PWD/.build/p6-origin-trial/install" MMDB_P6_PREFIX="$PWD/.build/p6-ci/install" make origin-commit-test

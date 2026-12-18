@@ -1,0 +1,35 @@
+--- a/src/backend/tcop/postgres.c
++++ b/src/backend/tcop/postgres.c
+@@ -180,6 +180,7 @@
+ static void bind_param_error_callback(void *arg);
+ void (*mmdb_frontend_hook)(int, const char *) = NULL;
+ void (*mmdb_started_hook)(void) = NULL;
++void (*mmdb_simple_complete_hook)(void) = NULL;
+ 
+ static void start_xact_command(void);
+ static void finish_xact_command(void);
+@@ -1300,6 +1301,9 @@
+ 			if (use_implicit_block)
+ 				EndImplicitTransactionBlock();
+ 			finish_xact_command();
++			/* Граница после освобождения SQL locks и до выдачи command tag. */
++			if (mmdb_simple_complete_hook && !use_implicit_block)
++				mmdb_simple_complete_hook();
+ 		}
+ 		else if (IsA(parsetree->stmt, TransactionStmt))
+ 		{
+--- a/src/include/access/mmdb_hooks.h
++++ b/src/include/access/mmdb_hooks.h
+@@ -5,10 +5,11 @@
+ 
+ #include "executor/tuptable.h"
+ 
+-#define MMDB_CORE_HOOK_ABI 2
++#define MMDB_CORE_HOOK_ABI 3
+ 
+ extern PGDLLIMPORT void (*mmdb_frontend_hook)(int message, const char *query);
+ extern PGDLLIMPORT void (*mmdb_started_hook)(void);
++extern PGDLLIMPORT void (*mmdb_simple_complete_hook)(void);
+ extern PGDLLIMPORT void (*mmdb_pre_wal_hook)(FullTransactionId xid);
+ 
+ struct RelationData;

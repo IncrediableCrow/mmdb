@@ -1,0 +1,60 @@
+name: MMDB RPM qualification
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  rpm:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            label: X64
+          - arch: aarch64
+            label: ARM64
+    runs-on: [self-hosted, linux, '${{ matrix.label }}', ol10]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Проверка OL10 и зависимости чистой сборки
+        shell: bash
+        run: |
+          . /etc/os-release
+          test "$ID" = ol && test "${VERSION_ID%%.*}" = 10
+          test "$(uname -m)" = '${{ matrix.arch }}'
+          sudo packaging/rpm/build-deps.sh
+          python3 packaging/rpm/go-toolchain.py .build/p13/toolchain >> "$GITHUB_PATH"
+      - name: Проверка зафиксированных Go modules
+        run: |
+          mkdir -p .build/tmp .build/go-cache .build/gomod
+          export TMPDIR="$PWD/.build/tmp" GOCACHE="$PWD/.build/go-cache" GOMODCACHE="$PWD/.build/gomod"
+          go mod download
+          go mod verify
+      - name: Сборка RPM и SRPM из pin исходников
+        run: |
+          mkdir -p .build/tmp .build/p13
+          export TMPDIR="$PWD/.build/tmp"
+          MMDB_POSTGRES_VARIANT=p122a P1_PROFILE=p13 python3 scripts/build.py source
+          PG_SOURCE_ARCHIVE="$PWD/.build/p122a-p13/postgresql-18.4.tar.bz2" packaging/rpm/build.sh
+      - name: RPM install, ABI, matching PGXS, preservation
+        shell: bash
+        run: |
+          set -o pipefail
+          a=.build/p13/rpm/artifacts
+          runtime=$(find "$a" -name 'mmdb-runtime-p13-0.1.0*.rpm' ! -name '*.src.rpm')
+          devel=$(find "$a" -name 'mmdb-runtime-p13-devel-*.rpm')
+          sudo env TMPDIR="$PWD/.build/tmp" python3 -B packaging/rpm/test-package.py --runtime "$runtime" --devel "$devel" --work "$PWD/.build/p13/rpm-test" --cluster 2>&1 | tee .build/p13/package-test.log
+      - name: Регрессии применимого Go пути
+        run: |
+          export TMPDIR="$PWD/.build/tmp" GOCACHE="$PWD/.build/go-cache" GOMODCACHE="$PWD/.build/gomod"
+          go test ./...
+          go test -race ./...
+          go vet ./...
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rpm-${{ matrix.arch }}
+          include-hidden-files: true
+          path: |
+            .build/p13/rpm/artifacts
+            .build/p13/package-test.log

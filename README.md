@@ -1,2 +1,237 @@
-# mmdb
-PostgreSQL Multi Master
+# MMDB
+
+MMDB — экспериментальная распределённая multi-master система на базе PostgreSQL 18.4. Она позволяет выполнять поддерживаемые SQL-транзакции на нескольких независимых участниках кластера, согласовывать их результаты и восстанавливать данные после отказов.
+
+## Назначение и возможности
+
+Система предназначена для исследования согласованной записи в кластере PostgreSQL с независимыми узлами в нескольких ЦОД. Клиенты используют стандартный PostgreSQL wire protocol, Simple Query и Extended Query. Специальный драйвер, обязательные transaction keys и изменения клиентских приложений не требуются.
+
+Реализованы распределённые транзакции, certification, ordered apply, восстановление IST и логическая передача snapshot (S1), динамическое управление membership, runtime fencing, automatic retention и compaction сегментированного GCS WAL. Все распределённые экспериментальные режимы требуют явной активации оператором.
+
+## Архитектура
+
+Каждый voter содержит собственную PGDATA, PostgreSQL с MMDB extension, локальный runtime Global Communication Service (GCS) и долговечное состояние GCS. Участники согласовывают команды через Raft. Для кластера из трёх voters требуется большинство из двух.
+
+```mermaid
+flowchart TB
+    C[Стандартные PostgreSQL clients]
+    C --> A[PostgreSQL + MMDB extension A]
+    C --> B[PostgreSQL + MMDB extension B]
+    C --> D[PostgreSQL + MMDB extension C]
+    A <--> G1[GCS A]
+    B <--> G2[GCS B]
+    D <--> G3[GCS C]
+    G1 <-->|Raft mTLS| G2
+    G2 <-->|Raft mTLS| G3
+    G3 <-->|Raft mTLS| G1
+    G1 --> S1[(WAL, snapshot, archive)]
+    G2 --> S2[(WAL, snapshot, archive)]
+    G3 --> S3[(WAL, snapshot, archive)]
+```
+
+GCS хранит согласованные полномочия исполнения, immutable decisions, canonical MWS, receipts и непрерывный RELEASE. PostgreSQL атомарно фиксирует пользовательский эффект, marker и локальный prefix. Archive сохраняет авторитетную историю результатов, а независимая attestation и recovery pins защищают материал, необходимый для восстановления.
+
+## Транзакционная модель
+
+Основной конкурентный профиль допускает несколько speculative execution domains и единственное право финализации до strict RELEASE. Дополнительный экспериментальный профиль допускает не более двух pending ordered positions с одним правом Decide и проверенным durable predecessor на origin.
+
+```mermaid
+sequenceDiagram
+    participant C as Клиент
+    participant P as PostgreSQL origin
+    participant G as Raft GCS
+    participant Q as PostgreSQL peer
+    C->>P: SQL / COMMIT
+    P->>G: Applicable execution authority
+    P->>P: Exact statement cut и MWS capture
+    P->>G: Certification и Decide
+    G-->>P: Immutable agreed COMMIT
+    P->>P: Original PostgreSQL COMMIT / WAL
+    G->>Q: Ordered apply
+    P->>G: Durable receipt
+    Q->>G: Durable receipt
+    G->>G: Contiguous strict RELEASE
+    G-->>P: Exact outcome
+    P-->>C: Successful COMMIT
+    P->>G: Exact post-lock closure
+```
+
+Certification проверяет зависимости исходных statement read cuts и execution floor. Canonical MWS и original FullTransactionId сохраняются неизменными. При конфликте транзакция может получить согласованный ordered ABORT. COMMIT становится необратимым после agreed Decide. Strict RELEASE требует два distinct applicable durable receipts и продвижение без пропусков. Успешный клиентский COMMIT требует также original local completion. Повторный recovery effect сам по себе такого подтверждения не даёт.
+
+При потере ответа клиент может получить UNKNOWN. Новый SQL представляет отдельную попытку, поэтому автоматический повтор неизвестного результата опасен. При наличии идентификатора операции административный exact lookup позволяет проверить согласованный исход. Протокол сохраняет необходимые completion obligations независимо от клиентского READY.
+
+### SQL и ограничения
+
+Поддерживается READ COMMITTED, проверенные формы INSERT, UPDATE, DELETE и SELECT на зарегистрированных bootstrap-таблицах `public.accounts` и `public.accounts_aux`, implicit и explicit транзакции, независимые ключи и conservative relation dependencies. Произвольные таблицы, distributed DDL, foreign keys, пользовательские triggers, deferred constraints, locking SELECT и другие уровни изоляции не квалифицированы. Предельный canonical MWS в конкурентном профиле составляет 4096 байт, до 64 операций и 64 read dependencies. Два execution domains на voter и шесть на кластер. Exact snapshot visibility требует applicable RELEASE и точной runtime authority.
+
+## Отказоустойчивость
+
+При потере одного voter здоровая пара может завершать immutable obligations и новые транзакции при достижимой авторитетной готовности. Потеря origin после Decide требует ordered replay и durable receipts; исход решения сохраняется. Смена Raft leader допускает exact retry. При потере quorum согласование новых решений прекращается до восстановления большинства.
+
+IST применяет необходимый непрерывный suffix. S1 восстанавливает PGDATA из сертифицированного логического baseline и authoritative suffix, проверяет новую generation и публикует READY только с применимым доказательством. Replacement использует согласованные membership transitions. Runtime fencing исключает stale authority. Работающий процесс и доступный TCP-порт не доказывают READY.
+
+## Системные требования
+
+- Oracle Linux 10, PostgreSQL 18.4 с точным набором patches и hook ABI 5 для конкурентного профиля.
+- RPM рассчитан на x86_64 и aarch64. Сборка и локальные проверки x86_64 выполнялись в OL10 userspace под QEMU. Native physical-server qualification для обеих архитектур остаётся открытой.
+- Минимум три voters, независимые PGDATA и GCS volumes. Двусторонняя TCP-доступность peer endpoints, mTLS, DNS или статические адреса и согласованные часы.
+- Дисковый запас включает PGDATA, PostgreSQL WAL, GCS WAL и snapshots, authoritative archive, staging S1, предыдущие поколения с recovery pins и temporary files. Измеряйте свободные блоки и inode при обычной работе и восстановлении. Универсальный гарантированный объём пока не установлен.
+
+## Сборка
+
+Из корня репозитория на Oracle Linux 10 установите системные зависимости и pinned Go toolchain.
+
+```sh
+sudo packaging/rpm/build-deps.sh
+python3 packaging/rpm/go-toolchain.py .build/toolchain
+# Добавьте bin из пути, напечатанного предыдущей командой, в PATH.
+export PATH="$(pwd)/.build/toolchain/bin:$PATH"
+mkdir -p .build/tmp .build/go-cache .build/gomod
+export TMPDIR="$PWD/.build/tmp" GOCACHE="$PWD/.build/go-cache" GOMODCACHE="$PWD/.build/gomod"
+go mod download
+go mod verify
+make go
+make concurrent-cluster
+```
+
+Версии и SHA256 исходных архивов, patches, результатов их применения и Go dependencies закреплены в [manifest](protocol/manifest/versions.json), [go.mod](go.mod) и [go.sum](go.sum). Сборка загружает PostgreSQL 18.4 из закреплённого upstream source archive. Go 1.26.4 обязателен.
+
+## RPM
+
+```sh
+MMDB_POSTGRES_VARIANT=p122a P1_PROFILE=p13 python3 scripts/build.py source
+PG_SOURCE_ARCHIVE="$PWD/.build/p122a-p13/postgresql-18.4.tar.bz2" packaging/rpm/build.sh
+cd .build/p13/rpm/artifacts
+sha256sum -c SHA256SUMS
+sudo dnf install ./mmdb-runtime-p13-0.1.0-0.2.p13.el10."$(uname -m)".rpm
+rpm -V mmdb-runtime-p13
+```
+
+Сборка создаёт runtime RPM, matching devel RPM с headers и PGXS, SRPM, manifests и SHA256. Runtime prefix версионный, `/opt/mmdb-p13/0.1.0-0.2.p13.el10`. Проверяйте `postgres-build.json` и `build-provenance.json` перед установкой. ABI extension привязан к server SHA256. Для разработки установите devel RPM той же версии.
+
+Установка и удаление RPM не выполняют bootstrap и не удаляют пользовательские state directories. Остановите runtime штатным способом перед удалением. Offline upgrade поддерживает проверенную замену совместимой extension при побайтно неизменном server binary и остановке всех runtime. Проверяйте совместимость через `mmdbctl cluster upgrade-offline` с точными старыми и новыми config и SHA256. Rolling upgrade и downgrade после несовместимого изменения persisted state не квалифицированы. Штатные systemd units ещё не поставляются.
+
+## Развёртывание
+
+На доверенной машине создайте конфигурации и отдельные mTLS credentials для трёх узлов с доступными peer endpoints.
+
+```sh
+python3 packaging/rpm/prepare-three-nodes.py ./cluster-config demo node-a.example node-b.example node-c.example
+```
+
+На каждом узле создайте выделенного служебного пользователя и каталоги.
+
+```sh
+id mmdb-preview >/dev/null 2>&1 || sudo useradd --system --user-group --no-create-home --shell /sbin/nologin mmdb-preview
+sudo install -d -m 0750 -o root -g mmdb-preview /etc/mmdb-preview
+sudo install -d -m 0700 -o mmdb-preview -g mmdb-preview /var/lib/mmdb-preview
+```
+
+Передайте по защищённому каналу только индивидуальный комплект
+`node.pem`, `node.key`, `ca.pem`, `config.json` и общий
+`bootstrap-password`. CA key оставьте на доверенной машине. Генератор выпускает
+тестовые сертификаты сроком 30 дней. В каждом полученном config до bootstrap
+установите `postgres_prefix` в
+`/opt/mmdb-p13/0.1.0-0.2.p13.el10/pg`. Из защищённого staging-каталога
+соответствующего узла выполните:
+
+```sh
+sudo install -m 0640 -o root -g mmdb-preview config.json ca.pem node.pem /etc/mmdb-preview/
+sudo install -m 0600 -o mmdb-preview -g mmdb-preview node.key bootstrap-password /etc/mmdb-preview/
+sudo runuser -u mmdb-preview -- /opt/mmdb-p13/0.1.0-0.2.p13.el10/bin/mmdbctl cluster validate /etc/mmdb-preview/config.json
+sudo runuser -u mmdb-preview -- sh -c '
+  MMDB_BOOTSTRAP_PASSWORD=$(cat /etc/mmdb-preview/bootstrap-password) || exit 1
+  export MMDB_BOOTSTRAP_PASSWORD
+  exec /opt/mmdb-p13/0.1.0-0.2.p13.el10/bin/mmdbctl cluster bootstrap /etc/mmdb-preview/config.json
+'
+sudo runuser -u mmdb-preview -- /opt/mmdb-p13/0.1.0-0.2.p13.el10/bin/mmdbctl cluster run /etc/mmdb-preview/config.json
+```
+
+В следующих примерах выполняйте административные команды и psql от имени
+`mmdb-preview`, установив PATH к bin установленного MMDB и переменную CONFIG
+в `/etc/mmdb-preview/config.json`. В шагах с несколькими узлами используйте
+соответствующий локальный config и member ID.
+
+Запускайте runtime на всех трёх узлах. Bootstrap выполняется один раз для нового кластера. В отдельной сессии проверяйте `mmdbctl cluster status "$CONFIG"`, quorum, membership и локальную `Eligible=true`. PostgreSQL слушает loopback; используйте SQL-клиент локально или через SSH.
+
+### Первичная подготовка archive и активация
+
+Для экспериментальной distributed обработки требуется durable authoritative snapshot и действующий incremental archive. На новом пустом стенде выполните административную подготовку до выдачи доступа приложениям.
+
+1. В одной административной сессии SQL выполните `SELECT mmdb_client.register_transaction('KEY', 'INTENT');`, затем `/*mmdb:key=KEY*/ BEGIN;`, `INSERT INTO public.accounts (id, shard, amount) VALUES (1001, 1, 20);` и `COMMIT;`. Для KEY используйте новые 32 hex-символа, для INTENT новые 64 hex-символа. Этот специальный вызов относится исключительно к начальной подготовке archive.
+2. На первом voter выполните `mmdbctl cluster checkpoint-v3 CONFIG 1`. Полученный `Manifest.ID` передайте другим voters командой `mmdbctl cluster checkpoint-v3 CONFIG MEMBER CHECKPOINT`.
+3. На всех трёх выполните `mmdbctl cluster retention-baseline CONFIG MEMBER CHECKPOINT`. На первом запустите `mmdbctl cluster retention-start CONFIG CHECKPOINT OPERATION EPOCH`, используя новый operation ID и epoch из `retention-status`. Дождитесь `Local.Published` всех voters. Выполните `mmdbctl cluster archive-stage CONFIG MEMBER` на каждом, затем `archive-retire CONFIG 1` и `archive-anchor CONFIG 1` на первом. Проверьте `ActiveArchiveVersion=1`.
+4. Создайте вторую административную запись тем же способом с новыми KEY и INTENT, заменив INSERT на UPDATE строки 1001. Повторите checkpoint и retention с новым operation ID. На первом выполните `archive-delta-stage CONFIG 1`, на всех `archive-delta-ack CONFIG MEMBER`, на первом `archive-retire CONFIG 1`. Проверьте `ActiveArchiveVersion=2`.
+5. На всех выполните `mmdbctl cluster compact-state CONFIG MEMBER` и проверьте durable publication. Остановите все три runtime командой `mmdbctl cluster stop CONFIG` без пользовательской нагрузки. Запустите их под служебным пользователем с одинаковыми opt-in flags:
+
+```sh
+export MMDB_ATOMIC_AUTO_TRIAL=1 MMDB_RELEASE_FRESHNESS_TRIAL=1
+export MMDB_P122D_EXECUTION=1 MMDB_P122E_COMMIT=1
+mmdbctl cluster run "$CONFIG"
+```
+
+После exact READY используйте обычный PostgreSQL client без дополнительных параметров MMDB.
+
+```sh
+PGPASSFILE=/var/lib/mmdb-preview/state/client.pgpass \
+  /opt/mmdb-p13/0.1.0-0.2.p13.el10/pg/bin/psql -X -v VERBOSITY=verbose \
+  "host=127.0.0.1 port=56431 dbname=probe user=mmdb_user sslmode=require"
+```
+
+Укажите локальный порт из config. Выполните INSERT на первом voter, UPDATE на втором и DELETE на третьем, проверяя exact пользовательские данные на всех участниках после каждого COMMIT.
+
+## Конфигурация и управление
+
+Обычная `distributed_transaction_processing` остаётся выключенной. Experimental flags задаются оператором серверного runtime. `MMDB_P123_PENDING=1` включает ограниченную очередь двух pending positions. `MMDB_P12_COMPLETION_REUSE=1`, `MMDB_P12_WITNESS_WAIT=1` и `MMDB_P12_RELEASE_COORDINATION=1` являются независимыми opt-in оптимизациями. Completion reuse является приоритетным кандидатом измерений; остальные требуют дополнительных оценок в выбранном окружении. Для последовательного профиля используются только atomic и release freshness flags.
+
+`mmdbctl cluster status CONFIG` показывает согласованное состояние; `transaction CONFIG ID` выполняет authoritative lookup; `retention-status CONFIG` показывает ход retention. Доступны checkpoint, compaction, согласованный drain, stop-check/stop-execute/stop-cancel, replacement-allocate/replacement-start/replacement-status; точный интерфейс реализован в [CLI](src/cli/cluster.go). Для плановой остановки используйте согласованный stop contract с уникальным operation ID, последовательно выполняя на целевом voter:
+
+```sh
+ID=1
+OP=maintenance-a-001
+mmdbctl cluster drain "$CONFIG" "$ID" "$OP"
+mmdbctl cluster maintenance "$CONFIG" "$ID"
+mmdbctl cluster stop-check "$CONFIG" "$ID" "$OP"
+mmdbctl cluster stop-execute "$CONFIG" "$ID" "$OP"
+mmdbctl cluster stop "$CONFIG"
+```
+
+При отказе любого шага прекратите последовательность. После возврата runtime через `cluster run` выполните `mmdbctl cluster stop-cancel "$CONFIG" "$ID" "$OP"` и проверьте status. При аварийном завершении требуются existing recovery и exact restart-close evidence. EOF и timeout не доказывают освобождение locks.
+
+## Тестирование
+
+```sh
+make go test race vet
+go mod verify
+make docs
+make abi-smoke
+```
+
+PostgreSQL integration tests требуют непривилегированного пользователя и подходящих установленных ABI profiles. Например `make integration-cluster` собирает совместимый последовательный профиль для `make transparent-protocol-test MMDB_P91_PREFIX="$PWD/.build/p91-p10-local/install"`. Для recovery fixtures используются `make recovery-test` с `MMDB_P72_PREFIX` и `MMDB_P6_PREFIX`; соответствующие profiles и команды сборки определены в [Makefile](Makefile) и [CI](.github/workflows/build-and-test.yml).
+
+После сборки RPM отдельный стенд проверяет установку, ABI, matching PGXS, сохранение данных и трёхузловой PostgreSQL workload:
+
+```sh
+sudo python3 packaging/rpm/test-package.py --runtime PATH_TO_RUNTIME_RPM \
+  --devel PATH_TO_DEVEL_RPM --work "$PWD/.build/rpm-test" --cluster
+```
+
+На реальной OL10 build host используйте обычную проверку RPM и filesystem permissions. Тестовые credentials и runtime state остаются вне Git.
+
+## Структура проекта
+
+- `src/gcs` — Raft, transaction RSM, durable state, ordered apply, archive и recovery.
+- `src/cli` — административный интерфейс mmdbctl.
+- `src/postgres` — PostgreSQL hook patches и MMDB extension.
+- `protocol` — pinned versions и protocol fixtures.
+- `scripts/build.py` — сборка и проверка source pins.
+- `packaging/rpm` — RPM specs и упаковка.
+- `tests` — автоматические тесты и синтетические fixtures.
+
+## Текущие ограничения
+
+MMDB остаётся экспериментальным продуктом. Production WAN qualification, native performance, гарантии ограниченного дискового объёма, unattended эксплуатационный lifecycle и полная квалификация install/upgrade/rollback ещё открыты. Возможны temporary unavailability, certification refusals и UNKNOWN. Local QEMU throughput не определяет производительность независимых физических серверов. Успешный обычный COMMIT требует доступности большинства, applicable authority, исправного storage и завершения ordered obligations. Не выполняйте неподтверждённый повтор SQL. В случае расхождения данных или integrity failure остановите пользовательские записи и сохраните authoritative evidence.
+
+## Лицензирование
+
+Лицензии PostgreSQL и сторонних зависимостей приведены в [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) и каталоге [licenses](licenses). Собственная лицензия MMDB пока не определена владельцем проекта.

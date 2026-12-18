@@ -1,0 +1,164 @@
+--- a/transparent_trial.h
++++ b/transparent_trial.h
+@@ -141,6 +141,9 @@
+ 
+ #if MMDB_HOOK_ABI >= 5
+ static bool p122a_exact;
++static uint64 p122b_runtime;
++static bool p122b_read_grant;
++static LocalReadiness p122b_identity;
+ 
+ /* Пауза работает только при явном выборе фазы и наличии файла стенда. */
+ static void
+@@ -176,8 +179,8 @@
+ static bool
+ p101_read_barrier(LocalReadiness *e, TimestampTz deadline)
+ {
+-	char request[320];
+-	char reply[96];
++	char request[448];
++	char reply[256];
+ 	int length;
+ 	volatile bool ready = false;
+ 
+@@ -189,6 +192,15 @@
+ #endif
+ 	PG_TRY();
+ 	{
++#if MMDB_HOOK_ABI >= 5
++		if (p122a_exact)
++			length = snprintf(request, sizeof(request), "P9/1 READ2 %s %s %032d " UINT64_FORMAT
++							  " %s " UINT64_FORMAT " %s " UINT64_FORMAT "\n",
++							  p9_database, p9_principal, 0, e->floor, e->generation, p122b_runtime,
++							  p122b_read_grant ? transaction.id : "-",
++							  p122b_read_grant ? transaction.grant : 0);
++		else
++#endif
+ 		length = snprintf(request, sizeof(request), "P9/1 READ %s %s %032d " UINT64_FORMAT " %s\n",
+ 						  p9_database, p9_principal, 0, e->floor, e->generation);
+ 		adapter_connect(deadline);
+@@ -201,6 +213,31 @@
+ 		if (strcmp(reply, "P9/1 READ_UNAVAILABLE") == 0)
+ 			ereport(ERROR, (errcode(ERRCODE_CANNOT_CONNECT_NOW),
+ 							errmsg("MMDB: отсутствует подтверждение quorum для чтения")));
++#if MMDB_HOOK_ABI >= 5
++		if (p122a_exact)
++		{
++			uint64 member, epoch, runtime, floor, version;
++			char generation[97];
++			int used = 0;
++
++			ready = sscanf(reply, "P9/1 READ2_READY " UINT64_FORMAT " " UINT64_FORMAT " %96s "
++						   UINT64_FORMAT " " UINT64_FORMAT " " UINT64_FORMAT "%n",
++						   &member, &epoch, generation, &runtime, &floor, &version, &used) == 6 &&
++				!reply[used] && version != 0 && runtime != 0 &&
++				member == e->member && epoch == e->epoch && floor == e->floor &&
++				strcmp(generation, e->generation) == 0 &&
++				(p122b_runtime == 0 ||
++				 (runtime == p122b_runtime && member == p122b_identity.member &&
++				  epoch == p122b_identity.epoch && e->recovery == p122b_identity.recovery &&
++				  strcmp(generation, p122b_identity.generation) == 0));
++			if (ready && !p122b_runtime)
++			{
++				p122b_runtime = runtime;
++				p122b_identity = *e;
++			}
++		}
++		else
++#endif
+ 		ready = strcmp(reply, "P9/1 READ_READY") == 0;
+ 	}
+ 	PG_FINALLY();
+@@ -288,6 +325,7 @@
+ 	LocalReadiness after;
+ 	volatile bool ready = false;
+ 
++	p122b_read_grant = attempt_fd >= 0;
+ 	adapter_fd = -1;
+ 	PG_TRY();
+ 	{
+@@ -306,10 +344,25 @@
+ 	PG_FINALLY();
+ 	{
+ 		adapter_fd = attempt_fd;
++		p122b_read_grant = false;
+ 		p101_close_readiness();
+ 	}
+ 	PG_END_TRY();
+ 	return ready;
++}
++static void
++p122b_bind_writer(void)
++{
++	LocalReadiness evidence;
++
++	if (!p122a_exact || !p101_read_trial)
++		return;
++	p101_close_readiness();
++	if (!p122a_read_barrier(&evidence, GetCurrentTimestamp() + INT64CONST(3000000)) ||
++		evidence.member != transaction.member || evidence.epoch != transaction.epoch ||
++		evidence.floor != transaction.floor || strcmp(evidence.generation, transaction.generation))
++		ereport(ERROR, (errcode(ERRCODE_CANNOT_CONNECT_NOW),
++						errmsg("MMDB: исходная authority GRANT недоступна")));
+ }
+ #endif
+ 
+@@ -398,6 +451,25 @@
+ 		standard_ExecutorRun(query, direction, count);
+ }
+ 
++#if MMDB_HOOK_ABI >= 5
++/* Снимок проверяем до согласованного READ2. Успешная проверка в RSM
++ * допускает уже связанный снимок, даже если его ответ задержался. */
++static bool
++p122b_snapshot_authority(Snapshot snapshot)
++{
++	LocalReadiness candidate, agreed;
++	bool have_guard = adapter_readiness(&candidate);
++
++	p101_close_readiness();
++	return have_guard && p122b_runtime != 0 && IsMVCCSnapshot(snapshot) &&
++		p101_snapshot_covers(snapshot, &candidate) &&
++		p122a_read_barrier(&agreed, GetCurrentTimestamp() + INT64CONST(3000000)) &&
++		agreed.floor == candidate.floor && agreed.recovery == candidate.recovery &&
++		agreed.member == candidate.member && agreed.epoch == candidate.epoch &&
++		strcmp(agreed.generation, candidate.generation) == 0;
++}
++#endif
++
+ static void
+ p101_executor_run(QueryDesc *query, ScanDirection direction, uint64 count)
+ {
+@@ -409,9 +481,7 @@
+ 		if (XactIsoLevel != XACT_READ_COMMITTED || !p6_search_path())
+ 			p6_reject("несовместимый контекст чтения");
+ 		p122a_pause("p122a-after-snapshot");
+-		if (!IsMVCCSnapshot(query->snapshot) ||
+-			!p122a_read_barrier(&e, GetCurrentTimestamp() + INT64CONST(3000000)) ||
+-			!p101_snapshot_covers(query->snapshot, &e))
++		if (!p122b_snapshot_authority(query->snapshot))
+ 			ereport(ERROR, (errcode(ERRCODE_CANNOT_CONNECT_NOW),
+ 							errmsg("MMDB: снимок не соответствует exact RELEASE")));
+ 		/* Частичный Execute не входит в квалифицируемый профиль G1. */
+--- a/transaction_adapter.h
++++ b/transaction_adapter.h
+@@ -416,6 +416,9 @@
+ }
+ 
+ static void adapter_started(void);
++#if MMDB_HOOK_ABI >= 5 && MMDB_TRANSPARENT_TRIAL
++static void p122b_bind_writer(void);
++#endif
+ 
+ static void
+ adapter_begin_attempt(void)
+@@ -423,6 +426,9 @@
+ 	PG_TRY();
+ 	{
+ 		adapter_admit();
++#if MMDB_HOOK_ABI >= 5 && MMDB_TRANSPARENT_TRIAL
++		p122b_bind_writer();
++#endif
+ #if MMDB_TRANSPARENT_TRIAL
+ 		/* В Extended Parse уже мог открыть команду только для каталогов. */
+ 		if (IsTransactionState())

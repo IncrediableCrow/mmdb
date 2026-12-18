@@ -1,0 +1,71 @@
+--- a/src/backend/executor/nodeModifyTable.c
++++ b/src/backend/executor/nodeModifyTable.c
+@@ -51,6 +51,8 @@
+  */
+ 
+ #include "postgres.h"
++
++#include "access/mmdb_hooks.h"
+ 
+ #include "access/htup_details.h"
+ #include "access/tableam.h"
+@@ -131,6 +133,8 @@
+ 	LockTupleMode lockmode;
+ } UpdateContext;
+ 
++
++void (*mmdb_row_hook)(Relation, CmdType, ItemPointer, TupleTableSlot *) = NULL;
+ 
+ static void ExecBatchInsert(ModifyTableState *mtstate,
+ 							ResultRelInfo *resultRelInfo,
+@@ -1273,6 +1277,9 @@
+ 		ar_insert_trig_tcs = NULL;
+ 	}
+ 
++	if (mmdb_row_hook)
++		mmdb_row_hook(resultRelInfo->ri_RelationDesc, CMD_INSERT, NULL, slot);
++
+ 	/* AFTER ROW INSERT Triggers */
+ 	ExecARInsertTriggers(estate, resultRelInfo, slot, recheckIndexes,
+ 						 ar_insert_trig_tcs);
+@@ -1540,6 +1547,9 @@
+ 		 */
+ 		ar_delete_trig_tcs = NULL;
+ 	}
++
++	if (mmdb_row_hook)
++		mmdb_row_hook(resultRelInfo->ri_RelationDesc, CMD_DELETE, tupleid, NULL);
+ 
+ 	/* AFTER ROW DELETE Triggers */
+ 	ExecARDeleteTriggers(estate, resultRelInfo, tupleid, oldtuple,
+@@ -2332,6 +2342,9 @@
+ 											   true, false,
+ 											   NULL, NIL,
+ 											   (updateCxt->updateIndexes == TU_Summarizing));
++
++	if (mmdb_row_hook)
++		mmdb_row_hook(resultRelInfo->ri_RelationDesc, CMD_UPDATE, tupleid, slot);
+ 
+ 	/* AFTER ROW UPDATE Triggers */
+ 	ExecARUpdateTriggers(context->estate, resultRelInfo,
+--- a/src/include/access/mmdb_hooks.h
++++ b/src/include/access/mmdb_hooks.h
+@@ -3,10 +3,17 @@
+ 
+ #include "access/transam.h"
+ 
+-#define MMDB_CORE_HOOK_ABI 1
++#include "executor/tuptable.h"
++
++#define MMDB_CORE_HOOK_ABI 2
+ 
+ extern PGDLLIMPORT void (*mmdb_frontend_hook)(int message, const char *query);
+ extern PGDLLIMPORT void (*mmdb_started_hook)(void);
+ extern PGDLLIMPORT void (*mmdb_pre_wal_hook)(FullTransactionId xid);
+ 
++struct RelationData;
++
++extern PGDLLIMPORT void (*mmdb_row_hook)(struct RelationData *relation, CmdType operation,
++										 ItemPointer oldtid, TupleTableSlot *newslot);
++
+ #endif

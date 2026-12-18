@@ -1,0 +1,93 @@
+--- a/src/backend/access/transam/xact.c
++++ b/src/backend/access/transam/xact.c
+@@ -27,6 +27,7 @@
+ #include "access/transam.h"
+ #include "access/twophase.h"
+ #include "access/xact.h"
++#include "access/mmdb_hooks.h"
+ #include "access/xlog.h"
+ #include "access/xloginsert.h"
+ #include "access/xlogrecovery.h"
+@@ -345,6 +346,8 @@
+ static void CleanupTransaction(void);
+ static void CheckTransactionBlock(bool isTopLevel, bool throwError,
+ 								  const char *stmtType);
++void (*mmdb_pre_wal_hook)(FullTransactionId) = NULL;
++
+ static void CommitTransaction(void);
+ static TransactionId RecordTransactionAbort(bool isSubXact);
+ static void StartTransaction(void);
+@@ -2337,6 +2340,9 @@
+ 	 */
+ 	if (!is_parallel_worker)
+ 		PreCommit_CheckForSerializationFailure();
++
++	if (!is_parallel_worker && mmdb_pre_wal_hook)
++		mmdb_pre_wal_hook(s->fullTransactionId);
+ 
+ 	/* Prevent cancel/die interrupt while cleaning up */
+ 	HOLD_INTERRUPTS();
+--- a/src/backend/tcop/postgres.c
++++ b/src/backend/tcop/postgres.c
+@@ -34,6 +34,7 @@
+ #include "access/parallel.h"
+ #include "access/printtup.h"
+ #include "access/xact.h"
++#include "access/mmdb_hooks.h"
+ #include "catalog/pg_type.h"
+ #include "commands/async.h"
+ #include "commands/event_trigger.h"
+@@ -177,6 +178,9 @@
+ static int	errdetail_params(ParamListInfo params);
+ static int	errdetail_abort(void);
+ static void bind_param_error_callback(void *arg);
++void (*mmdb_frontend_hook)(int, const char *) = NULL;
++void (*mmdb_started_hook)(void) = NULL;
++
+ static void start_xact_command(void);
+ static void finish_xact_command(void);
+ static bool IsTransactionExitStmt(Node *parsetree);
+@@ -2789,6 +2793,8 @@
+ 	if (!xact_started)
+ 	{
+ 		StartTransactionCommand();
++		if (mmdb_started_hook)
++			mmdb_started_hook();
+ 
+ 		xact_started = true;
+ 	}
+@@ -4749,6 +4755,9 @@
+ 		if (ignore_till_sync && firstchar != EOF)
+ 			continue;
+ 
++		if (mmdb_frontend_hook && firstchar != PqMsg_Query && firstchar != EOF)
++			mmdb_frontend_hook(firstchar, NULL);
++
+ 		switch (firstchar)
+ 		{
+ 			case PqMsg_Query:
+@@ -4760,6 +4769,9 @@
+ 
+ 					query_string = pq_getmsgstring(&input_message);
+ 					pq_getmsgend(&input_message);
++
++					if (mmdb_frontend_hook)
++						mmdb_frontend_hook(firstchar, query_string);
+ 
+ 					if (am_walsender)
+ 					{
+--- /dev/null
++++ b/src/include/access/mmdb_hooks.h
+@@ -0,0 +1,12 @@
++#ifndef MMDB_HOOKS_H
++#define MMDB_HOOKS_H
++
++#include "access/transam.h"
++
++#define MMDB_CORE_HOOK_ABI 1
++
++extern PGDLLIMPORT void (*mmdb_frontend_hook)(int message, const char *query);
++extern PGDLLIMPORT void (*mmdb_started_hook)(void);
++extern PGDLLIMPORT void (*mmdb_pre_wal_hook)(FullTransactionId xid);
++
++#endif
