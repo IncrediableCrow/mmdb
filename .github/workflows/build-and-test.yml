@@ -18,18 +18,15 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
-      - run: GOFLAGS=-short make verify docs go test vet race
-      - run: go mod verify
-      - name: GCS, admission, replay и capacity fixtures
+      - name: Проверки и полные диагностические логи
         shell: bash
-        run: |
-          set -o pipefail
-          GOFLAGS=-short make gcs-test 2>&1 | tee gcs.log
+        run: bash scripts/ci-foundation.sh
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: gcs
-          path: gcs.log
+          name: foundation-diagnostics
+          include-hidden-files: true
+          path: .build/ci-logs/
 
   oracle-linux:
     if: github.event_name == 'workflow_dispatch'
