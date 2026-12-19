@@ -168,3 +168,185 @@ func TestArchiveAvailabilityProofStale(t *testing.T) {
 		t.Fatal("актуальный proof после смены membership отклонён")
 	}
 }
+
+// Согласованная граница исполнения переживает snapshot и не снимается
+// повтором, прежней authority или отменой после начала остановки.
+func TestCoordinatedStopReplay(t *testing.T) {
+	id := fixtureConfig(1).Identity
+	id.DevelopmentCapacity, id.DynamicMembership = true, true
+	h := transactionMachineTest{t, newMachine(id), newMachine(id)}
+	a, b, c := Origin{1, id.Epoch, "a"}, Origin{2, id.Epoch, "b"}, Origin{3, id.Epoch, "c"}
+	for _, origin := range []Origin{a, b, c} {
+		h.apply(TransactionRequest{Operation: RegisterGeneration, Origin: origin}, "")
+		h.apply(TransactionRequest{Operation: PublishReadiness, Origin: origin, Ready: true, EvidenceVersion: 1}, "")
+	}
+	proof := func(x, y Origin) []Readiness {
+		return []Readiness{h.a.transactions.readiness[x.Member], h.a.transactions.readiness[y.Member]}
+	}
+	authority := StopAuthority{Incarnation: "first-runtime", Postmaster: 100}
+	q := TransactionRequest{Operation: MaintainDrain, Origin: a, Lifecycle: &LifecycleRequest{ID: "stop-a", Stop: authority, Health: proof(b, c)}}
+	h.apply(q, "")
+	h.apply(q, "")
+	other := TransactionRequest{Operation: MaintainDrain, Origin: b, Lifecycle: &LifecycleRequest{ID: "stop-b", Stop: authority, Health: proof(a, c)}}
+	h.apply(other, "maintenance_occupied")
+	q.Operation = MaintainAuthorize
+	h.apply(q, "")
+	q.Operation = MaintainExecute
+	h.apply(q, "")
+	h.apply(q, "")
+	if h.a.transactions.executionMaintenance() || !h.a.transactions.draining(a.Member) {
+		t.Fatal("healthy pair или target fence")
+	}
+	q.Operation = MaintainCancel
+	h.apply(q, "stop_already_executing")
+	other.Origin, other.Lifecycle.Health = c, proof(a, b)
+	h.apply(other, "maintenance_occupied")
+	snap, err := snapshotFor(id, h.a.applied, 1, h.a.records)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored, err := restore(id, snap)
+	if err != nil || !reflect.DeepEqual(h.a.transactions, restored.transactions) {
+		t.Fatalf("snapshot lease: %v", err)
+	}
+	q.Operation = MaintainComplete
+	h.apply(q, "stale_stop_authority")
+	q.Lifecycle = &LifecycleRequest{ID: "stop-a", Stop: StopAuthority{Incarnation: "next-runtime", Postmaster: 100}}
+	h.apply(q, "stale_stop_authority")
+	q.Lifecycle.Stop.Postmaster = 101
+	h.apply(q, "")
+	q.Operation = MaintainExecute
+	h.apply(q, "stale_maintenance")
+	other.Origin, other.Lifecycle.Health = b, proof(a, c)
+	h.apply(other, "")
+	other.Operation = MaintainCancel
+	h.apply(other, "")
+	other.Operation = MaintainDrain
+	h.apply(other, "lifecycle_capacity_or_reuse")
+}
+
+func TestCoordinatedStopRuntimeFenceAndDrain(t *testing.T) {
+	id := fixtureConfig(1).Identity
+	id.DynamicMembership, id.DevelopmentCapacity = true, true
+	h := transactionMachineTest{t, newMachine(id), newMachine(id)}
+	a, b, c := Origin{1, id.Epoch, "a"}, Origin{2, id.Epoch, "b"}, Origin{3, id.Epoch, "c"}
+	for _, o := range []Origin{a, b, c} {
+		h.apply(TransactionRequest{Operation: RegisterGeneration, Origin: o}, "")
+		h.apply(TransactionRequest{Operation: PublishReadiness, Origin: o, Ready: true, EvidenceVersion: 1}, "")
+	}
+	m := h.a
+	apply := func(req atomicRetryRequest, want string) Result {
+		t.Helper()
+		got := testOperationalCommand(t, m, req)
+		if got.Rejection != want {
+			t.Fatal(got, want)
+		}
+		return got
+	}
+	intent := func(incarnation string) [32]byte {
+		return sha256.Sum256([]byte("mmdb-runtime-incarnation-v1\x00" + incarnation))
+	}
+	fence := apply(atomicRetryRequest{Phase: "fence", Owner: a, Intent: intent("runtime-a")}, "")
+	authority := StopAuthority{Incarnation: "runtime-a", Runtime: fence.Index, Postmaster: 100}
+	execution := atomicRetryRequest{Phase: "reserve", Owner: a, Runtime: fence.Index, Execution: 1, Intent: [32]byte{1}}
+	execution.Slot = apply(execution, "").Index
+	execution.Phase = "execute"
+	apply(execution, "")
+	l := &LifecycleRequest{ID: "coordinated-stop", Stop: authority, Health: []Readiness{m.transactions.readiness[b.Member], m.transactions.readiness[c.Member]}}
+	request := TransactionRequest{Operation: MaintainDrain, Origin: a, Lifecycle: l}
+	transition := func(op TransactionOperation, want string) {
+		t.Helper()
+		request.Operation = op
+		_, code, _ := m.transactions.lifecycle(id, m.applied+1, request)
+		if code != want {
+			t.Fatalf("%s: %s, expected %s", op, code, want)
+		}
+	}
+	transition(MaintainDrain, "")
+	transition(MaintainAuthorize, "operation_pending")
+	next := apply(atomicRetryRequest{Phase: "fence", Owner: a, Previous: fence.Index, Intent: intent("runtime-b")}, "")
+	transition(MaintainAuthorize, "stale_stop_authority")
+	transition(MaintainCancel, "stale_stop_authority")
+	l.Stop = StopAuthority{Incarnation: "runtime-b", Runtime: next.Index, Postmaster: 101}
+	// Новый runtime и отсутствие старого backend без exact closure недостаточны.
+	transition(MaintainComplete, "operation_pending")
+	execution.Phase = "close"
+	apply(execution, "")
+	// Fence отозвал READY; возвращаемся через штатное доказательство префикса.
+	m.transactions.readiness[a.Member] = Readiness{Origin: a, Ready: true, EvidenceVersion: 2, Runtime: next.Index}
+	transition(MaintainComplete, "")
+	if m.transactions.maintenance != nil || !m.transactions.quiescent() {
+		t.Fatal("lease или capacity не освобождены")
+	}
+}
+
+func TestCoordinatedStopImmutableCompletion(t *testing.T) {
+	id := fixtureConfig(1).Identity
+	id.DevelopmentCapacity = true
+	h := transactionMachineTest{t, newMachine(id), newMachine(id)}
+	a, b, c := Origin{1, id.Epoch, "a"}, Origin{2, id.Epoch, "b"}, Origin{3, id.Epoch, "c"}
+	for _, o := range []Origin{a, b, c} {
+		h.apply(TransactionRequest{Operation: RegisterGeneration, Origin: o}, "")
+		h.apply(TransactionRequest{Operation: PublishReadiness, Origin: o, Ready: true, EvidenceVersion: 1}, "")
+	}
+	tx := h.apply(TransactionRequest{Operation: RegisterTransaction, Key: TransactionKey{TransactionScope{"db", "role"}, "immutable"}, Intent: sha256.Sum256([]byte("intent"))}, "")
+	grant := h.apply(TransactionRequest{Operation: RequestAdmission, ID: tx.ID, Origin: a}, "").Grant
+	lease := &LifecycleRequest{ID: "drain-immutable", Stop: StopAuthority{Incarnation: "runtime-a", Postmaster: 100}, Health: []Readiness{h.a.transactions.readiness[b.Member], h.a.transactions.readiness[c.Member]}}
+	drain := TransactionRequest{Operation: MaintainDrain, Origin: a, Lifecycle: lease}
+	h.apply(drain, "")
+	authorize := drain
+	authorize.Operation = MaintainAuthorize
+	h.apply(authorize, "operation_pending")
+	raw := []byte("synthetic immutable material")
+	digest := sha256.Sum256(raw)
+	chosen := h.apply(TransactionRequest{Operation: ChooseDecision, ID: tx.ID, Origin: a, Token: grant, Decision: Commit, FullTransactionID: 42, Material: raw, Fingerprint: digest}, "")
+	h.apply(authorize, "operation_pending")
+	for _, o := range []Origin{b, c} {
+		h.apply(TransactionRequest{Operation: PublishApplyReceipt, ID: tx.ID, Token: grant, Origin: o, Receipt: ApplyReceipt{Origin: o, ID: o.Generation, DecisionIndex: chosen.DecisionIndex, Sequence: chosen.Sequence, Watermark: chosen.Sequence, Fingerprint: digest}}, "")
+		h.apply(authorize, "operation_pending")
+	}
+	release := h.apply(TransactionRequest{Operation: ReleaseAdmission, ID: tx.ID, Token: grant, Origin: b}, "")
+	if !release.Released || release.Decision != Commit {
+		t.Fatal(release)
+	}
+	for _, o := range []Origin{a, b, c} {
+		h.apply(TransactionRequest{Operation: PublishReadiness, Origin: o, Ready: true, EvidenceVersion: 2, Watermark: chosen.Sequence}, "")
+	}
+	lease.Health = []Readiness{h.a.transactions.readiness[b.Member], h.a.transactions.readiness[c.Member]}
+	h.apply(authorize, "")
+	authorize.Operation = MaintainExecute
+	h.apply(authorize, "")
+}
+
+func TestCoordinatedStopRejectsStaleHealthAndRecovery(t *testing.T) {
+	id := fixtureConfig(1).Identity
+	id.DynamicMembership, id.DevelopmentCapacity = true, true
+	h := transactionMachineTest{t, newMachine(id), newMachine(id)}
+	a, b, c := Origin{1, id.Epoch, "a"}, Origin{2, id.Epoch, "b"}, Origin{3, id.Epoch, "c"}
+	for _, o := range []Origin{a, b, c} {
+		h.apply(TransactionRequest{Operation: RegisterGeneration, Origin: o}, "")
+		h.apply(TransactionRequest{Operation: PublishReadiness, Origin: o, Ready: true, EvidenceVersion: 1}, "")
+	}
+	l := &LifecycleRequest{ID: "stop-with-dependencies", Stop: StopAuthority{Incarnation: "running", Postmaster: 100}, Health: []Readiness{h.a.transactions.readiness[b.Member], h.a.transactions.readiness[c.Member]}}
+	drain := TransactionRequest{Operation: MaintainDrain, Origin: a, Lifecycle: l}
+	health := append([]Readiness(nil), l.Health...)
+	l.Health = health[:1]
+	h.apply(drain, "insufficient_healthy_participants")
+	l.Health = append([]Readiness(nil), health...)
+	l.Health[0].Watermark++
+	h.apply(drain, "insufficient_healthy_participants")
+	l.Health = health
+	pin := &LifecycleRequest{ID: "actual-pin", Receiver: c, Checkpoint: strings.Repeat("a", 64)}
+	h.apply(TransactionRequest{Operation: PinRecovery, Origin: b, Lifecycle: pin}, "")
+	h.apply(drain, "recovery_dependency")
+	h.apply(TransactionRequest{Operation: CancelRecovery, Origin: c, Lifecycle: pin}, "")
+	replacement := TransactionRequest{Operation: AuthorizeReplacement, Origin: b, Lifecycle: &LifecycleRequest{ID: "replace-c", ReplacementTarget: c, NewMember: 4, Health: []Readiness{h.a.transactions.readiness[a.Member], h.a.transactions.readiness[b.Member]}}}
+	h.apply(replacement, "")
+	h.apply(drain, "maintenance_occupied")
+	replacement.Operation = CancelReplacement
+	h.apply(replacement, "")
+	h.apply(drain, "")
+	replacement.Operation = AuthorizeReplacement
+	replacement.Lifecycle.ID = "other-replacement"
+	h.apply(replacement, "maintenance_occupied")
+}

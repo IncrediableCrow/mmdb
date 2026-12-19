@@ -316,6 +316,11 @@ func (r *cluster) startGCS(m *memberRuntime) error {
 	s.DeferCompactionCleanup()
 	n, err := gcs.Start(r.ctx, cfg, s, r)
 	if err != nil {
+		// Сохраняем первичную причину ошибки проверенного snapshot отдельно
+		// от публичного error class. Integrity validation не изменяется.
+		if cause := errors.Unwrap(err); cause != nil {
+			r.log.Error("gcs_start_failure", "member", m.spec.ID, "error", err.Error(), "cause", cause.Error())
+		}
 		_ = s.Close()
 		return err
 	}

@@ -88,6 +88,10 @@ func (r *cluster) memberCommand(ctx context.Context, m *memberRuntime, req Reque
 	if req.Action == "archive-anchor" {
 		return r.recordArchiveAnchor(ctx, m)
 	}
+	switch req.Action {
+	case "stop-status", "can-stop", "drain", "stop-check", "stop-cancel", "maintenance", "stop-execute":
+		return r.maintenance(ctx, m, req)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	switch req.Action {
@@ -101,8 +105,6 @@ func (r *cluster) memberCommand(ctx context.Context, m *memberRuntime, req Reque
 		return r.stageArchiveDelta(ctx, m)
 	case "archive-stage":
 		return r.stageOutcomeArchive(ctx, m)
-	case "drain", "stop-check", "stop-cancel", "maintenance", "stop-execute":
-		return r.maintenance(ctx, m, req)
 	case "up":
 		if err := r.startGCS(m); err != nil {
 			return nil, err

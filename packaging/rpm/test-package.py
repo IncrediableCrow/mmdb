@@ -124,7 +124,7 @@ def main(args):
         assert defaults['peer_port']==57431 and defaults['postgres_port']==56431
         init_before=init_config.read_bytes()
         init_stat=init_config.stat()
-    elif any(release in versions[0] for release in ('0.4.p13','0.5.p13','0.6.p13')):
+    elif any(release in versions[0] for release in ('0.4.p13','0.5.p13','0.6.p13','0.7.p13')):
         raise RuntimeError('отсутствует initialization payload')
     if (prefix/'libexec/membership.py').is_file():
         # Root CLI импортирует membership, но не должен создавать unmanaged
@@ -173,6 +173,8 @@ def main(args):
         if args.init_interrupt:controls.append('--interrupt')
         if args.init_recovery:controls.append('--recovery')
         if args.init_retention:controls.append('--retention')
+        if args.init_prestop:controls.append('--prestop')
+        if args.init_prestop_recovery:controls.append('--prestop-recovery')
         sp.run([sys.executable,'-B',REPO/'packaging/bootstrap/test-initialization.py',
                 '--prefix',prefix,'--work',initialization_root,'--port',str(args.port_base+100),
                 '--initiator',str(args.init_initiator),*controls],check=True)
@@ -247,6 +249,8 @@ if __name__=='__main__':
     p.add_argument('--init-interrupt',action='store_true')
     p.add_argument('--init-recovery',action='store_true')
     p.add_argument('--init-retention',action='store_true')
+    p.add_argument('--init-prestop',action='store_true')
+    p.add_argument('--init-prestop-recovery',action='store_true')
     started=time.monotonic()
     try:
         main(p.parse_args())

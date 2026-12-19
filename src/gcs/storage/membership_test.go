@@ -465,3 +465,61 @@ func requireReplacementBlocked(c *cluster, target uint64, stage string) {
 		Origin: txOrigin(1), Lifecycle: &gcs.LifecycleRequest{ID: "prior-condition",
 			ReplacementTarget: txOrigin(target), NewMember: 4, Health: proofs}}, foundation.Kind(want))
 }
+
+// Snapshot до authorization и согласованный WAL suffix до Remove должны
+// восстанавливаться вместе. Проверяем lease до дальнейшего перехода epoch.
+func TestReplacementRestartBeforeRemove(t *testing.T) {
+	c, start := startDynamicCluster(t)
+	txBootstrap(c, 1)
+	c.until([]uint64{1, 2, 3}, func() bool {
+		return c.nodes[2].Status().Applied >= c.nodes[1].Status().Applied && c.nodes[3].Status().Applied >= c.nodes[1].Status().Applied
+	})
+	for _, i := range []uint64{1, 2} {
+		c.until([]uint64{1, 2, 3}, func() bool {
+			err := c.nodes[i].Compact(c.ctx)
+			if err != nil && foundation.Classify(err) != foundation.TemporaryUnavailable {
+				t.Fatal(err)
+			}
+			return err == nil
+		})
+	}
+	s, err := c.nodes[1].InspectAdmission(c.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := gcs.TransactionRequest{Operation: gcs.AuthorizeReplacement, Origin: txOrigin(1), Lifecycle: &gcs.LifecycleRequest{ID: "replace-before-remove", ReplacementTarget: txOrigin(3), NewMember: 4, Health: []gcs.Readiness{s.CurrentReadiness[0], s.CurrentReadiness[1]}}}
+	transact(c, 1, "pre-remove-authorize", request, "")
+	s, err = c.nodes[1].InspectAdmission(c.ctx)
+	if err != nil || s.Lifecycle.Maintenance == nil {
+		t.Fatal(s, err)
+	}
+	lease := *s.Lifecycle.Maintenance
+	c.until([]uint64{1, 2}, func() bool { return c.nodes[2].Status().Applied >= lease.Index })
+	for _, i := range []uint64{1, 2} {
+		snapshot, err := c.stores[i].Snapshot()
+		if err != nil || snapshot.GetMetadata().GetIndex() >= lease.Index {
+			t.Fatal("не достигнута граница snapshot + suffix", err)
+		}
+		t.Logf("member=%d snapshot=%d committed=%d authorization=%d", i, snapshot.GetMetadata().GetIndex(), c.nodes[i].Status().Committed, lease.Index)
+		c.stop(i)
+	}
+	c.stop(3)
+	for _, i := range []uint64{1, 2} {
+		start(i, false)
+	}
+	leader := txPairLeader(c, 1, 2)
+	c.until([]uint64{1, 2}, func() bool {
+		return c.nodes[1].Status().Applied >= lease.Index && c.nodes[2].Status().Applied >= lease.Index
+	})
+	for _, i := range []uint64{1, 2} {
+		view, err := c.nodes[i].InspectAdmission(c.ctx)
+		if err != nil || view.Lifecycle.Maintenance == nil || *view.Lifecycle.Maintenance != lease {
+			t.Fatal("не восстановлен exact lease", view, err)
+		}
+		membership, err := c.nodes[i].CurrentMembership(c.ctx)
+		if err != nil || membership.Epoch != request.Origin.Epoch || membership.Voters != [3]protocol.MemberID{1, 2, 3} {
+			t.Fatal(membership, err)
+		}
+	}
+	t.Logf("leader=%d; exact pre-remove lease restored", leader)
+}

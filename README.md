@@ -159,7 +159,7 @@ sudo dnf install ./mmdb-runtime-p13-0.1.0-0.5.p13.el10."$(uname -m)".rpm
 rpm -V mmdb-runtime-p13
 ```
 
-Сборка создаёт runtime RPM, matching devel RPM с headers и PGXS, SRPM, manifests и SHA256. Runtime prefix версионный, `/opt/mmdb-p13/0.1.0-0.6.p13.el10`. Проверяйте `postgres-build.json` и `build-provenance.json` перед установкой. ABI extension привязан к server SHA256. Для разработки установите devel RPM той же версии.
+Сборка создаёт runtime RPM, matching devel RPM с headers и PGXS, SRPM, manifests и SHA256. Runtime prefix версионный, `/opt/mmdb-p13/0.1.0-0.7.p13.el10`. Проверяйте `postgres-build.json` и `build-provenance.json` перед установкой. ABI extension привязан к server SHA256. Для разработки установите devel RPM той же версии.
 
 Установка и удаление RPM не выполняют bootstrap и не удаляют пользовательские state directories. Остановите runtime штатным способом перед удалением. Offline upgrade поддерживает проверенную замену совместимой extension при побайтно неизменном server binary и остановке всех runtime. Проверяйте совместимость через `mmdbctl cluster upgrade-offline` с точными старыми и новыми config и SHA256. Rolling upgrade и downgrade после несовместимого изменения persisted state не квалифицированы. RPM устанавливает unified systemd unit, конфигурацию по умолчанию и CLI в PATH. При первой установке единственной версии на чистой системе RPM создаёт ссылку active. Установка последующих версий сохраняет существующий выбор и не запускает сервис.
 
@@ -256,19 +256,19 @@ sudo install -d -m 0700 -o mmdb-preview -g mmdb-preview /var/lib/mmdb-preview
 `bootstrap-password`. CA key оставьте на доверенной машине. Генератор выпускает
 тестовые сертификаты сроком 30 дней. В каждом полученном config до bootstrap
 установите `postgres_prefix` в
-`/opt/mmdb-p13/0.1.0-0.6.p13.el10/pg`. Из защищённого staging-каталога
+`/opt/mmdb-p13/0.1.0-0.7.p13.el10/pg`. Из защищённого staging-каталога
 соответствующего узла выполните:
 
 ```sh
 sudo install -m 0640 -o root -g mmdb-preview config.json ca.pem node.pem /etc/mmdb-preview/
 sudo install -m 0600 -o mmdb-preview -g mmdb-preview node.key bootstrap-password /etc/mmdb-preview/
-sudo runuser -u mmdb-preview -- /opt/mmdb-p13/0.1.0-0.6.p13.el10/bin/mmdbctl cluster validate /etc/mmdb-preview/config.json
+sudo runuser -u mmdb-preview -- /opt/mmdb-p13/0.1.0-0.7.p13.el10/bin/mmdbctl cluster validate /etc/mmdb-preview/config.json
 sudo runuser -u mmdb-preview -- sh -c '
   MMDB_BOOTSTRAP_PASSWORD=$(cat /etc/mmdb-preview/bootstrap-password) || exit 1
   export MMDB_BOOTSTRAP_PASSWORD
-  exec /opt/mmdb-p13/0.1.0-0.6.p13.el10/bin/mmdbctl cluster bootstrap /etc/mmdb-preview/config.json
+  exec /opt/mmdb-p13/0.1.0-0.7.p13.el10/bin/mmdbctl cluster bootstrap /etc/mmdb-preview/config.json
 '
-sudo runuser -u mmdb-preview -- /opt/mmdb-p13/0.1.0-0.6.p13.el10/bin/mmdbctl cluster run /etc/mmdb-preview/config.json
+sudo runuser -u mmdb-preview -- /opt/mmdb-p13/0.1.0-0.7.p13.el10/bin/mmdbctl cluster run /etc/mmdb-preview/config.json
 ```
 
 В следующих примерах выполняйте административные команды и psql от имени
@@ -298,7 +298,7 @@ mmdbctl cluster run "$CONFIG"
 
 ```sh
 PGPASSFILE=/var/lib/mmdb-preview/state/client.pgpass \
-  /opt/mmdb-p13/0.1.0-0.6.p13.el10/pg/bin/psql -X -v VERBOSITY=verbose \
+  /opt/mmdb-p13/0.1.0-0.7.p13.el10/pg/bin/psql -X -v VERBOSITY=verbose \
   "host=127.0.0.1 port=56431 dbname=probe user=mmdb_user sslmode=require"
 ```
 
@@ -322,7 +322,7 @@ Systemd создаёт частные `/run/mmdb` и `/var/lib/mmdb`. При н�
 и её фактическую конфигурацию. Команды выполняет оператор:
 
 ```sh
-test -L /etc/mmdb/active || sudo ln -s /opt/mmdb-p13/0.1.0-0.6.p13.el10 /etc/mmdb/active
+test -L /etc/mmdb/active || sudo ln -s /opt/mmdb-p13/0.1.0-0.7.p13.el10 /etc/mmdb/active
 sudo install -m 0640 -o root -g mmdb-preview /etc/mmdb-preview/config.json /etc/mmdb/config.json
 sudo systemctl daemon-reload
 sudo systemctl enable mmdb
@@ -417,7 +417,7 @@ sudo python3 packaging/rpm/test-package.py --runtime PATH_TO_RUNTIME_RPM \
 Для проверки unit и lifecycle после подготовки отдельного стенда:
 
 ```sh
-packaging/systemd/verify-unit.sh /opt/mmdb-p13/0.1.0-0.6.p13.el10 .build/unit-verify
+packaging/systemd/verify-unit.sh /opt/mmdb-p13/0.1.0-0.7.p13.el10 .build/unit-verify
 sudo packaging/systemd/native-check.sh
 ```
 
@@ -445,3 +445,23 @@ MMDB остаётся экспериментальным продуктом. Pro
 ## Лицензирование
 
 Лицензии PostgreSQL и сторонних зависимостей приведены в [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) и каталоге [licenses](licenses). Собственная лицензия MMDB пока не определена владельцем проекта.
+
+
+## Согласованная плановая остановка
+
+Внешняя система управления контейнерами использует локальный административный интерфейс. `can-stop` показывает текущую возможность остановки и возвращает наблюдение. `prepare-stop` резервирует единственную согласованную операцию в кластере и закрывает новый допуск транзакций на целевом voter. Подготовка ожидает завершения действующих полномочий, immutable COMMIT, strict RELEASE и exact closure. `stop-status` читает согласованный lease. `cancel-stop` отменяет подготовку до начала исполнения.
+
+```bash
+# На участнике перед плановым остановом контейнера
+set -e
+prepared=$(mmdbctl prepare-stop --json)
+operation=$(printf '%s' "$prepared" | python3 -c 'import json,sys; print(json.load(sys.stdin)["operation_id"])')
+mmdbctl execute-stop --operation-id "$operation" --json
+systemctl stop mmdb
+```
+
+`execute-stop` требует точный `operation_id`, повторно проверяет живые свидетельства двух оставшихся voters и согласовывает переход в `EXECUTING`. Runtime штатно останавливает локальный PostgreSQL. После положительного ответа внешняя система непосредственно выполняет остановку контейнера. Для отмены перед исполнением используйте `mmdbctl cancel-stop --operation-id "$operation" --json`. После согласованного исполнения отмена запрещена. Истечение времени не освобождает reservation. При restart MMDB завершает её после подтверждения нового runtime, нового postmaster, applicable READY и exact closure. Следующую остановку выполняйте после полного возвращения предыдущего участника.
+
+JSON версии 1 содержит `allowed`, `operation_id`, `cluster_id`, `node` (member ID), `state`, `reason`, `membership_epoch`, `agreed_index` (при наличии lease), `available_voters`, `remaining_voters` и `required_voters`. Неизвестные counts возвращаются как null. Состояния `DRAINING`, `PREPARED`, `EXECUTING`, `CANCELLED`, `INACTIVE`, `NONE` и `UNKNOWN` описывают границы согласованной операции. Exit codes 0 — успешное действие или наблюдение; 1 — отказ; 2 — неверные аргументы; 3 — недоступен authoritative результат; 4 — неопределённый исход мутации. При коде 4 сохраняйте operation ID и сверяйте `stop-status --operation-id` перед повтором. `INACTIVE` означает, что идентификатор уже использован и lease завершён; повторное исполнение запрещено. Причины включают `STOP_ALREADY_RESERVED`, `SURVIVOR_NOT_READY`, `RECOVERY_IN_PROGRESS`, `CLOSURE_OR_TRANSACTION_PENDING`, `DRAIN_TIMEOUT`, `STALE_AUTHORITY`, `STOP_ALREADY_EXECUTING`, `INSUFFICIENT_QUORUM` и `OPERATION_UNKNOWN`.
+
+Плановая остановка требует двух оставшихся участника с подтверждённым released prefix и доступным recovery material. Во время остановки здоровая пара может выполнять обычные транзакции. Retention ограничен активным maintenance lease; действующие лимиты истории остаются применимыми. Сервис systemd по-прежнему поддерживает аварийный shutdown в существующей fault model. Внешняя система обязана выполнять непосредственно проверенное разрешение и исключать произвольно отложенное использование старых результатов. SIGKILL, выключение хоста и игнорирование протокола внешней системой находятся вне согласования плановых остановок.

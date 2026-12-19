@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Изолированная проверка пользовательского init через реальные SSH и PostgreSQL."""
 import argparse
+import concurrent.futures
 import importlib.util
 import base64
 import hashlib
@@ -36,7 +37,11 @@ def main():
     parser.add_argument("--replacement-interrupt", action="store_true", help="Restart surviving voters при действующем replacement lease")
     parser.add_argument("--recovery", action="store_true", help="Потеря PGDATA после инициализации в отдельном fixture")
     parser.add_argument("--retention", action="store_true", help="Ограниченный ordinary workload до automatic retention")
+    parser.add_argument("--prestop", action="store_true", help="Конкурентные согласованные остановки и возврат")
+    parser.add_argument("--prestop-recovery", action="store_true", help="S1 после согласованной остановки с сохранением прежнего PGDATA")
     args = parser.parse_args()
+    if args.prestop_recovery:
+        assert args.prestop, "planned S1 требует pre-stop fixture"
     if args.replacement_unavailable or args.replacement_interrupt:
         assert args.replacement, "fault control требует replacement"
     if args.native:
@@ -378,31 +383,33 @@ def main():
                 return json.loads(sp.check_output(["runuser", "-u", user, "--", ctl, "cluster", action,
                                                   configs_runtime[i-1], *map(str, values)], text=True, timeout=40))
             active_members = [1,2,3]
-            def wait_all():
+            def wait_all(members=None):
                 deadline = time.monotonic() + 150
                 while time.monotonic() < deadline:
                     statuses = [sp.run(["runuser", "-u", user, "--", ctl, "cluster", "readiness", c],
-                                       capture_output=True, timeout=5) for c in [configs_runtime[i-1] for i in active_members]]
+                                       capture_output=True, timeout=5) for c in [configs_runtime[i-1] for i in (members or active_members)]]
                     if all(status.returncode == 0 for status in statuses):
                         return
                     time.sleep(.25)
                 raise RuntimeError("READY не достигнута")
-            def sql(i, text, physical=False):
+            def sql_argv(i, physical=False):
                 cfg = internal[i-1]
                 state = Path(cfg["state_dir"])
                 host = str(Path(cfg["ipc_dir"]) / str(i)) if physical else "127.0.0.1"
                 role = "mmdb_apply_worker" if physical else "mmdb_user"
-                return sp.check_output(["runuser", "-u", user, "--", "env", f"PGPASSFILE={state}/client.pgpass",
-                                        "PGSSLMODE=require" if not physical else "PGSSLMODE=disable",
-                                        prefix / "pg/bin/psql", "-XAt", "-v", "ON_ERROR_STOP=1",
-                                        "-h", host, "-p", str(cfg["node"].get("learner_port") or cfg["members"][i-1]["port"]),
-                                        "-U", role, "-d", "probe", "-f", "-"], input=text + "\n", text=True, timeout=60).strip()
+                return ["runuser", "-u", user, "--", "env", f"PGPASSFILE={state}/client.pgpass",
+                        "PGSSLMODE=require" if not physical else "PGSSLMODE=disable",
+                        prefix / "pg/bin/psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-h", host,
+                        "-p", str(cfg["node"].get("learner_port") or cfg["members"][i-1]["port"]),
+                        "-U", role, "-d", "probe", "-f", "-"]
+            def sql(i, text, physical=False):
+                return sp.check_output(sql_argv(i,physical),input=text+"\n",text=True,timeout=60).strip()
             wait_all()
             old = admin(1, "status")["Global"]["RequiredWatermark"]
             assert all(sql(i, "SELECT id,amount,token FROM accounts ORDER BY id", True) == "" for i in (1,2,3))
             expected = {}
-            def ordinary(i, key):
-                wait_all()
+            def ordinary(i, key, members=None):
+                wait_all(members)
                 token = str(uuid.uuid4())
                 amount = i
                 out = sql(i, f"BEGIN;\nINSERT INTO accounts(id,shard,amount,token) VALUES({key},1,{amount},'{token}');\nCOMMIT;")
@@ -417,7 +424,7 @@ def main():
             workers.clear()
             def start_member(i):
                 config=configs[i-1]
-                with (config.parent/"runtime.log").open("a") as log:
+                with (config.parent/f"runtime-{time.time_ns()}.log").open("x") as log:
                     return sp.Popen(["runuser","-u",user,"--",ctl,"operate",config],stdout=log,stderr=log)
             workers.append(start_member(1))
             deadline=time.monotonic()+70
@@ -428,6 +435,10 @@ def main():
                     evidence=json.loads(result.stdout)
                     if evidence["runtime_initialized"] and not evidence["quorum"] and evidence["members"]:
                         print("I26 no quorum:",json.dumps(evidence),flush=True)
+                        if args.prestop:
+                            denied = sp.run([ctl,"prepare-stop","--config",configs[0],"--json"],capture_output=True,text=True,timeout=30)
+                            assert denied.returncode != 0 and not json.loads(denied.stdout)["allowed"], denied.stdout
+                            print("P04 no quorum refusal:",denied.stdout,flush=True)
                         if args.native:
                             observed=native_request(configs[0].parent/"pki",nodes[0],dict(nodes=[],request=dict(action="observe")))
                             assert observed["result"] == {"process_running":True,"authoritative":False}
@@ -485,6 +496,154 @@ def main():
                 assert seen == set(expected)
                 print(f"{label}: {len(expected)} ordinary COMMIT и exact canonical MWS", flush=True)
             verify_effects("I24/I30/I31/I33/I36 PASS")
+            if args.prestop:
+                def stop_cli(i, action, operation=None):
+                    argv = [ctl, action, "--config", configs[i-1], "--json"]
+                    if operation:
+                        argv += ["--operation-id", operation]
+                    started = time.monotonic()
+                    got = sp.run(argv, text=True, capture_output=True, timeout=60)
+                    value = json.loads(got.stdout)
+                    print(json.dumps(dict(control=action, voter=i, seconds=time.monotonic()-started,
+                                          code=got.returncode, result=value)), flush=True)
+                    return got.returncode, value
+
+                def compete(members):
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=len(members)) as pool:
+                        results = list(pool.map(lambda i: stop_cli(i, "prepare-stop"), members))
+                    winners = [(i, v["operation_id"]) for i,(code,v) in zip(members,results) if code == 0 and v["allowed"]]
+                    assert len(winners) == 1, results
+                    return winners[0]
+
+                def wait_reservation_clear(i):
+                    deadline = time.monotonic()+120
+                    while time.monotonic()<deadline:
+                        try:
+                            if admin(i,"maintenance",i)["Maintenance"] is None:
+                                return
+                        except sp.SubprocessError:
+                            pass
+                        time.sleep(.25)
+                    raise RuntimeError("stop reservation не завершена")
+
+                deadline=time.monotonic()+15
+                while stop_cli(1,"can-stop")[0] != 0:
+                    if time.monotonic()>=deadline: raise RuntimeError("can-stop initial health evidence unavailable")
+                    time.sleep(.25)
+                # Actual открытый PostgreSQL transaction держит execution domain.
+                # До ROLLBACK подготовка не получает право исполнения.
+                held_token=str(uuid.uuid4())
+                operation="stop-"+uuid.uuid4().hex
+                with sp.Popen(sql_argv(1),stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE,text=True,bufsize=1) as active:
+                    active.stdin.write(f"BEGIN;\nINSERT INTO accounts(id,shard,amount,token) VALUES(99999,1,1,'{held_token}');\n")
+                    active.stdin.flush()
+                    assert [active.stdout.readline().strip(),active.stdout.readline().strip()]==["BEGIN","INSERT 0 1"]
+                    argv=[ctl,"prepare-stop","--config",configs[0],"--json","--operation-id",operation]
+                    with (root/"lost-prepare-response.log").open("x") as lost:
+                        request=sp.Popen(argv,stdout=lost,stderr=lost)
+                        try:
+                            deadline=time.monotonic()+12
+                            while time.monotonic()<deadline:
+                                lease=admin(1,"maintenance",1)["Maintenance"]
+                                if lease:
+                                    assert lease["Phase"]=="DRAINING" and lease["ID"]==operation,lease
+                                    break
+                                assert request.poll() is None,"prepare завершён до согласованного drain"
+                                time.sleep(.25)
+                            else: raise RuntimeError("DRAINING с открытым SQL не достигнут")
+                            # Теряем исходный CLI после applied reservation.
+                            request.kill(); request.wait(timeout=10)
+                            assert stop_cli(1,"stop-status",operation)[1]["state"]=="DRAINING"
+                        finally:
+                            if request.poll() is None: request.kill(); request.wait(timeout=10)
+                            active.stdin.write("ROLLBACK;\n"); active.stdin.flush()
+                            active.stdin.close()
+                            assert active.wait(timeout=20)==0,active.stderr.read()
+                code,value=stop_cli(1,"prepare-stop",operation)
+                assert code==0 and value["operation_id"]==operation,value
+                assert stop_cli(1,"cancel-stop",operation)[0]==0
+                print("P21/P36 lost CLI response and exact resume PASS",flush=True)
+                wait_all()
+                assert sql(1,"SELECT count(*) FROM accounts WHERE id=99999",True)=="0"
+                print("P12/P13 explicit SQL drain and exact closure PASS",flush=True)
+                winner, operation = compete([1,2])
+                assert stop_cli(winner,"prepare-stop",operation)[0] == 0
+                assert stop_cli(winner,"stop-status",operation)[1]["state"] == "PREPARED"
+                assert stop_cli(winner,"cancel-stop",operation)[0] == 0
+                assert stop_cli(winner,"stop-status",operation)[1]["state"] == "INACTIVE"
+                assert stop_cli(winner,"execute-stop",operation)[0] != 0
+                print("P18/P20/P23/P24 PASS",flush=True)
+                wait_all()
+                # Несогласованная остановка одного узла не выдаёт другому разрешение.
+                admin(3,"stop")
+                assert workers[2].wait(timeout=45)==0
+                assert stop_cli(1,"prepare-stop")[0] != 0
+                workers[2]=start_member(3)
+                wait_all()
+                print("P03 one unavailable voter refusal PASS",flush=True)
+                # Повторные остановки разных voters с ordinary записью пары.
+                selected = []
+                for cycle in range(3):
+                    if cycle == 0:
+                        target, operation = compete([1,2,3])
+                        print("P19 PASS",flush=True)
+                    else:
+                        leader = admin(1,"status")["Leader"]
+                        target = leader if leader and leader not in selected else next(i for i in active_members if i not in selected)
+                        code, value = stop_cli(target,"prepare-stop")
+                        assert code == 0,value
+                        operation = value["operation_id"]
+                    selected.append(target)
+                    prior_generation = next(m["Recovery"]["Local"]["Generation"] for m in admin(target,"status")["Members"] if m["Member"]["id"]==target)
+                    pair = [i for i in active_members if i != target]
+                    if cycle == 0:
+                        # Snapshot с PREPARED lease, затем agreed execution в WAL.
+                        deadline=time.monotonic()+35
+                        while True:
+                            try:
+                                admin(target,"compact-state",target)
+                                break
+                            except sp.SubprocessError:
+                                if time.monotonic()>=deadline: raise
+                                time.sleep(.25)
+                        state=Path(internal[target-1]["state_dir"])/str(target)
+                        image=reconcile.snapshot(lambda name:(state/name).read_bytes())
+                        assert image["Transactions"]["Maintenance"]["ID"]==operation
+                        print("P28 snapshot prepared:",image["Index"],flush=True)
+                        # Persisted lease не истекает после budget клиентского drain.
+                        time.sleep(16)
+                        assert stop_cli(pair[0],"prepare-stop")[0] != 0
+                        print("P22 reservation remains active PASS",flush=True)
+                    assert stop_cli(target,"execute-stop",operation)[0] == 0
+                    assert stop_cli(target,"cancel-stop",operation)[0] != 0
+                    assert stop_cli(pair[0],"prepare-stop")[0] != 0
+                    admin(target,"stop")
+                    assert workers[target-1].wait(timeout=45)==0
+                    planned_s1 = args.prestop_recovery and cycle == 2
+                    if planned_s1:
+                        data=Path(internal[target-1]["state_dir"])/str(target)/"data"
+                        data.rename(data.with_name("data-planned-stop-preserved"))
+                        print("P35 preserved PGDATA for planned S1:",prior_generation,flush=True)
+                    for i in pair:
+                        ordinary(i, 200+cycle*3+i, pair)
+                    workers[target-1]=start_member(target)
+                    wait_all()
+                    wait_reservation_clear(pair[0])
+                    if planned_s1:
+                        restored=next(m["Recovery"]["Local"]["Generation"] for m in admin(target,"status")["Members"] if m["Member"]["id"]==target)
+                        assert restored != prior_generation
+                        assert not admin(pair[0],"maintenance",pair[0])["Pins"]
+                        print("P35 planned S1 new generation and pin release:",prior_generation,restored,flush=True)
+                    assert stop_cli(target,"stop-status",operation)[1]["state"] == "INACTIVE"
+                    ordinary(target, 300+cycle)
+                    assert stop_cli(target,"execute-stop",operation)[0] != 0
+                    print(f"Planned stop cycle {cycle+1} target={target}: P25/P31/P32/P33 PASS",flush=True)
+                verify_effects("P39/P40 user data and canonical MWS PASS")
+                for i in active_members:
+                    historical_key=hashlib.sha256(b"mmdb-infra-test:baseline:1").hexdigest()[:32]
+                    historical=json.loads(sql(i,f"SELECT mmdb_client.transaction_status('{historical_key}');"))
+                    assert historical["decision"]=="COMMIT" and historical["completion"]=="RELEASED",historical
+                print("P40 historical lookup PASS",flush=True)
             if args.recovery:
                 wait_all()
                 before=next(m["Recovery"]["Local"]["Generation"] for m in admin(3,"status")["Members"]

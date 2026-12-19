@@ -156,9 +156,9 @@ def test(ctl, prefix, certs, root):
         t=time.monotonic()
         stop_lease=retries(lambda:command(1,"stop-check",1,"stop-A"))
         assert stop_lease["Maintenance"]["Phase"]=="STOP_ALLOWED"
-        assert "устаревший" in refused(1,"stop-execute",1,"old-token")
+        assert "stale_maintenance" in refused(1,"stop-execute",1,"old-token")
         report("stop_allowed",lease=stop_lease,ms=(time.monotonic()-t)*1000)
-        retries(lambda:command(1,"stop-execute",1,"stop-A"))
+        assert retries(lambda:command(1,"stop-execute",1,"stop-A"))["Maintenance"]["Phase"]=="STOP_EXECUTING"
         stop(1)
         wait(2,3)
         refused(2,"drain",2,"stop-second")
@@ -166,16 +166,14 @@ def test(ctl, prefix, certs, root):
             sql(node,"UPDATE accounts SET amount=amount+1 WHERE id=1")
             wait(2,3)
         begin(1)
+        wait(1,2,3)
         for _ in range(40):
             result=execute(args(1,"maintenance",1),env=env)
-            if result.returncode==0:
-                assert json.loads(result.stdout)["Maintenance"]["ID"]=="stop-A"
+            if result.returncode==0 and json.loads(result.stdout)["Maintenance"] is None:
                 break
             time.sleep(.1)
         else:
-            raise RuntimeError("maintenance lease не виден после restart")
-        command(1,"stop-cancel",1,"stop-A")
-        wait(1,2,3)
+            raise RuntimeError("maintenance lease не завершён после restart")
         assert sql(1,"SELECT amount FROM accounts WHERE id=1")==["103"]
         sql(1,"UPDATE accounts SET amount=amount+1 WHERE id=1")
         wait(1,2,3)

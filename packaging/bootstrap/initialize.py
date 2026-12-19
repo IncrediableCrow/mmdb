@@ -933,6 +933,140 @@ def local_status(args, action):
                 membership_lease=member_state.get("Lease") if member_state else None), 0 if state == "READY" else 2
 
 
+
+STOP_ACTIONS = ("can-stop", "prepare-stop", "cancel-stop", "stop-status", "execute-stop")
+
+
+def stop_reason(message):
+    if message == "SURVIVOR_NOT_READY":
+        return message
+    for fragment, code in (
+        ("maintenance_occupied", "STOP_ALREADY_RESERVED"),
+        ("recovery_dependency", "RECOVERY_IN_PROGRESS"),
+        ("operation_pending", "CLOSURE_OR_TRANSACTION_PENDING"),
+        ("insufficient_healthy_participants", "SURVIVOR_NOT_READY"),
+        ("не подтвердил readiness", "SURVIVOR_NOT_READY"),
+        ("оставшихся участников", "SURVIVOR_NOT_READY"),
+        ("stale_stop_authority", "STALE_AUTHORITY"),
+        ("stale_maintenance", "STALE_AUTHORITY"),
+        ("stop_already_executing", "STOP_ALREADY_EXECUTING"),
+        ("stop_not_prepared", "STOP_NOT_PREPARED"),
+        ("lifecycle_capacity_or_reuse", "OPERATION_REUSED_OR_CAPACITY"),
+        ("нет лидера", "INSUFFICIENT_QUORUM"),
+        ("unknown", "OPERATION_UNKNOWN"),
+    ):
+        if fragment in message:
+            return code
+    return "AUTHORITATIVE_UNAVAILABLE"
+
+
+def planned_stop(args):
+    from membership import local_admin
+    result = dict(version=1, allowed=False, node=None, cluster_id=None,
+                  operation_id=args.operation_id, state="UNKNOWN", reason=None,
+                  available_voters=None, remaining_voters=None, required_voters=2)
+    try:
+        agent = Agent(args.config)
+        legacy = Path(agent.d["legacy_config"])
+        if legacy.exists():
+            agent.config = legacy
+        cfg = read(agent.config)
+        require(cfg and cfg.get("node"), "отсутствует identity участника")
+        member = cfg["node"]["member"]
+        result.update(node=member, cluster_id=cfg["cluster_id"])
+    except (RuntimeError, ValueError, KeyError, OSError) as exc:
+        result.update(reason="INVALID_CONFIGURATION", detail=str(exc))
+        return result, 2
+
+    def fail(reason, detail=None, code=1):
+        result.update(reason=reason, detail=detail)
+        return result, code
+
+    def status():
+        return local_admin(agent, "maintenance", member).get("Maintenance")
+
+    def observe(lease):
+        if lease is None:
+            result.update(state="NONE")
+            return
+        result.update(operation_id=lease["ID"], target_member=lease["Target"]["Member"],
+                      membership_epoch=lease["Target"]["Epoch"], agreed_index=lease["Index"],
+                      state={"STOP_ALLOWED": "PREPARED", "STOP_EXECUTING": "EXECUTING"}.get(lease["Phase"], lease["Phase"]))
+
+    try:
+        lease = status()
+        if args.action == "can-stop":
+            assessment = local_admin(agent, "can-stop", member)
+            result.update(allowed=assessment["allowed"], state="OBSERVED",
+                          reason=None if assessment["allowed"] else stop_reason(assessment["reason"]))
+            if result["allowed"]:
+                result.update(available_voters=3, remaining_voters=2)
+            return result, 0 if result["allowed"] else 1
+        observe(lease)
+        if args.action == "stop-status":
+            if args.operation_id:
+                exact = local_admin(agent, "stop-status", member, args.operation_id)
+                result["operation_id"] = args.operation_id
+                if exact.get("Lease") is not None:
+                    observe(exact["Lease"])
+                else:
+                    for field in ("target_member", "membership_epoch", "agreed_index"):
+                        result.pop(field, None)
+                    result.update(state="INACTIVE" if exact["Used"] else "UNKNOWN", reason="OPERATION_NOT_ACTIVE")
+                    return result, 0 if exact["Used"] else 1
+            # Наблюдение не выдаёт право остановки.
+            return result, 0
+        if lease and (lease["Target"]["Member"] != member or lease["Phase"] == "REPLACEMENT_AUTHORIZED"):
+            return fail("STOP_ALREADY_RESERVED")
+        if args.operation_id and lease and lease["ID"] != args.operation_id:
+            return fail("STALE_AUTHORITY")
+        operation = args.operation_id or (lease["ID"] if lease else None)
+        if args.action == "prepare-stop":
+            operation = operation or "stop-" + secrets.token_hex(16)
+            result["operation_id"] = operation
+            if lease is None:
+                observe(local_admin(agent, "drain", member, operation)["Maintenance"])
+                if result["state"] != "DRAINING" or result["operation_id"] != operation:
+                    return fail("OPERATION_UNKNOWN", code=4)
+            if result["state"] == "EXECUTING":
+                return fail("STOP_ALREADY_EXECUTING")
+            deadline = time.monotonic() + 15
+            while True:
+                try:
+                    observe(local_admin(agent, "stop-check", member, operation)["Maintenance"])
+                    break
+                except RuntimeError as err:
+                    cause = stop_reason(str(err))
+                    if cause not in ("CLOSURE_OR_TRANSACTION_PENDING", "SURVIVOR_NOT_READY"):
+                        raise
+                    if time.monotonic() >= deadline:
+                        return fail("DRAIN_TIMEOUT" if cause == "CLOSURE_OR_TRANSACTION_PENDING" else cause, str(err))
+                    time.sleep(.25)
+            if result["state"] != "PREPARED" or result["operation_id"] != operation:
+                return fail("OPERATION_UNKNOWN", code=4)
+            result.update(allowed=True, available_voters=3, remaining_voters=2)
+            return result, 0
+        if operation is None or lease is None:
+            return fail("OPERATION_NOT_ACTIVE")
+        if args.action == "execute-stop" and args.operation_id is None:
+            return fail("OPERATION_ID_REQUIRED", code=2)
+        action = "stop-cancel" if args.action == "cancel-stop" else "stop-execute"
+        response = local_admin(agent, action, member, operation)
+        observe(response.get("Maintenance"))
+        if args.action == "cancel-stop":
+            result.update(state="CANCELLED", operation_id=operation)
+        else:
+            if result["state"] != "EXECUTING" or result["operation_id"] != operation:
+                return fail("OPERATION_UNKNOWN", code=4)
+            result.update(allowed=True, available_voters=2, remaining_voters=2)
+        return result, 0
+    except (RuntimeError, OSError, subprocess.SubprocessError) as err:
+        reason = stop_reason(str(err))
+        # После мутации без ответа не создаём новый operation ID.
+        if reason == "AUTHORITATIVE_UNAVAILABLE" and args.action in ("prepare-stop", "execute-stop", "cancel-stop"):
+            reason = "OPERATION_UNKNOWN"
+        return fail(reason, str(err), 4 if reason == "OPERATION_UNKNOWN" else 3 if reason in ("AUTHORITATIVE_UNAVAILABLE", "INSUFFICIENT_QUORUM") else 1)
+
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
@@ -944,6 +1078,9 @@ def main():
     init.add_argument("--dry-run", action="store_true")
     agent = subs.add_parser("init-agent")
     agent.add_argument("--lock", action="store_true")
+    for action in STOP_ACTIONS:
+        sub = subs.add_parser(action)
+        sub.add_argument("--operation-id")
     for action in ("status", "health", "nodes"):
         subs.add_parser(action)
     for action in ("add", "remove", "replace"):
@@ -984,12 +1121,14 @@ def main():
             return 0
         if args.action == "init":
             result, code = initialize(args), 0
+        elif args.action in STOP_ACTIONS:
+            result, code = planned_stop(args)
         elif args.action in ("add", "remove", "replace"):
             import membership
             result, code = membership.change(args), 0
         else:
             result, code = local_status(args, args.action)
-        if args.json or args.action == "health":
+        if args.json or args.action == "health" or args.action in STOP_ACTIONS:
             print(json.dumps(result, indent=2, ensure_ascii=False))
         elif args.action in ("status", "nodes"):
             print(f"Cluster: {result.get('cluster_id') or '—'}")

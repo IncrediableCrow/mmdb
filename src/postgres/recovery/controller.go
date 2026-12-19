@@ -590,8 +590,13 @@ func (c *Controller) recoverPass(ctx context.Context, s *durableState, status *S
 	// Surviving voter с проверенным released prefix и без активного решения
 	// использует штатный P8 finish с повторной authoritative проверкой.
 	// Это восстанавливает READY до выдачи S1 learner, не меняя RSM replay.
-	replacementFinish := v.ReplacementSurvivor && v.Active.ID == "" && s.Pending == nil
-	if !replacementFinish && !v.Learner && node.ExecutionTrialEnabled() && !v.Target.Ready && v.Target.EvidenceVersion != 0 &&
+	replacementFinish := (v.ReplacementSurvivor || v.StopRecovery) && v.Active.ID == "" && s.Pending == nil
+	// S1 остановленного voter также не может открыть READY window под
+	// STOP_EXECUTING. После durable install, exact replay и совпадения
+	// current identity доступен штатный finish, который повторно читает
+	// authoritative prefix и лишь затем закрывает pending recovery.
+	stopS1Finish := v.StopTargetRecovery && v.Active.ID == "" && s.Pending != nil && s.Current != nil && *s.Current == *local
+	if !replacementFinish && !stopS1Finish && !v.Learner && node.ExecutionTrialEnabled() && !v.Target.Ready && v.Target.EvidenceVersion != 0 &&
 		a.Watermark == v.Released && (s.Pending == nil || s.Current != nil && *s.Current == *local) {
 		c.report(status, Validating)
 		ready, err := c.finishRejoin(ctx, node, w, s, v, status, evidence)

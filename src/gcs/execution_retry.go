@@ -188,7 +188,7 @@ func (m *machine) applyExecutionRetry(id Identity, index uint64, req atomicRetry
 
 func (s *transactionState) executionEligible(id Identity, owner Origin) bool {
 	ready := s.readiness[owner.Member]
-	return id.DynamicMembership && id.learner == 0 && s.maintenance == nil && !s.draining(owner.Member) &&
+	return id.DynamicMembership && id.learner == 0 && !s.executionMaintenance() && !s.draining(owner.Member) &&
 		ready.Origin == owner && ready.Ready && ready.Watermark == s.floor
 }
 
@@ -450,7 +450,7 @@ func (s *Service) ExecutionAdmission(ctx context.Context, owner Origin, runtime 
 			out.Reason = "origin_changed"
 		case runtime == 0 || current.Runtime != runtime || current.Owner != owner:
 			out.Reason = "runtime_changed"
-		case t.maintenance != nil || t.draining(owner.Member):
+		case t.executionMaintenance() || t.draining(owner.Member):
 			out.Reason = "maintenance_authority"
 		case t.deliveryBlocks(owner.Member) || !ready.Ready:
 			out.Reason = "readiness_pending"

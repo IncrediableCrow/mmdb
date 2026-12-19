@@ -13,6 +13,8 @@ import (
 type RecoveryView struct {
 	Learner             bool
 	ReplacementSurvivor bool
+	StopRecovery        bool
+	StopTargetRecovery  bool
 	Index, Term         uint64
 	Released            uint64
 	Base                uint64
@@ -75,7 +77,9 @@ func (s *Service) readRecoveryView(ctx context.Context, cluster protocol.Cluster
 			return RecoveryView{}, foundation.Wrap(foundation.StorageFailure, "gcs.recovery.view.term", err)
 		}
 		view := RecoveryView{Index: l.applied, Term: term, Released: t.floor, Target: t.readiness[target],
-			Members: l.membership.Voters, Learner: l.membership.Learner == target,
+			StopRecovery:       t.maintenance != nil && t.maintenance.Stop != (StopAuthority{}) && l.membership.voter(target),
+			StopTargetRecovery: t.stopRecovery(target),
+			Members:            l.membership.Voters, Learner: l.membership.Learner == target,
 			ReplacementSurvivor: t.maintenance != nil && t.maintenance.Phase == "REPLACEMENT_AUTHORIZED" &&
 				l.membership.voter(target) && !t.draining(target)}
 		identity := l.membership.identity(s.config.Identity)

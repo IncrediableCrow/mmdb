@@ -305,9 +305,16 @@ func decodeTransaction(value string) (TransactionRequest, error) {
 
 	switch request.Operation {
 	case ActivateArchiveDelta, AcknowledgeArchiveDelta, RecordArchiveAnchor, RetireActiveArchive, AcknowledgeOutcomeArchive, PublishRetentionBaseline, RetireMWS, RefreshRetention, RetireCheckpoint, LimitRecoveryDelivery, AttestCheckpoint, AttestRetentionCheckpoint, PublishCheckpointCopy, RegisterTransaction, RegisterAndAdmit, RegisterGeneration, PublishReadiness, AttestLearner, RequestAdmission, ChooseDecision, ResolveTransaction, CancelUngrantedRegistration, PublishApplyReceipt, ReleaseAdmission,
-		MaintainDrain, MaintainAuthorize, MaintainCancel, AuthorizeReplacement, CancelReplacement, CompleteReplacement, PinRecovery, ReleaseRecovery, CancelRecovery:
+		MaintainDrain, MaintainAuthorize, MaintainCancel, MaintainExecute, MaintainComplete, AuthorizeReplacement, CancelReplacement, CompleteReplacement, PinRecovery, ReleaseRecovery, CancelRecovery:
 	default:
 		return request, fmt.Errorf("несовместимая операция транзакции")
+	}
+	if l := request.Lifecycle; l != nil && l.Stop != (StopAuthority{}) {
+		switch request.Operation {
+		case MaintainDrain, MaintainAuthorize, MaintainCancel, MaintainExecute, MaintainComplete:
+		default:
+			return request, fmt.Errorf("несовместимое stop authority")
+		}
 	}
 	if l := request.Lifecycle; l != nil &&
 		(l.Allocate != (MemberBinding{}) || l.LegacyFloor != 0 || l.AllocationAfter != 0) &&
@@ -693,7 +700,7 @@ func (s *transactionState) updateReadiness(id Identity, q TransactionRequest) (T
 	}
 	old := s.readiness[q.Origin.Member]
 	if q.Operation == RegisterGeneration {
-		if s.draining(q.Origin.Member) {
+		if s.draining(q.Origin.Member) && !s.stopRecovery(q.Origin.Member) {
 			return out, "maintenance_occupied", false
 		}
 		if old.Origin == q.Origin {

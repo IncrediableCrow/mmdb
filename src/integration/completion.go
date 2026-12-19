@@ -213,6 +213,7 @@ func (r *cluster) advance(ctx context.Context, m *memberRuntime) {
 			m.last.LastError = err.Error()
 			return
 		}
+		r.finishStop(ctx, m, leader, s)
 		m.last.LastError = ""
 		return
 	}
