@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 from pathlib import Path
 import shutil
 import subprocess
@@ -25,8 +26,12 @@ def sync_directory(path):
         os.close(fd)
 
 
-def atomic_write(destination, writer, mode=0o600):
-    fd, temporary = tempfile.mkstemp(prefix=".rpm-delivery-", dir=destination.parent)
+def atomic_write(destination, writer, mode=0o600, owned_temp=None):
+    if owned_temp is None:
+        fd, temporary = tempfile.mkstemp(prefix=".rpm-delivery-", dir=destination.parent)
+    else:
+        temporary = owned_temp
+        fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         with os.fdopen(fd, "w+b") as stream:
             os.fchmod(stream.fileno(), mode)
@@ -80,16 +85,27 @@ def deliver(source, expected, repo):
             state[arch] = owned
             atomic_write(ledger, lambda stream: stream.write(json.dumps(state, indent=2).encode()))
 
-        if pending and pending != entry:
+        pending_entry = {key: pending[key] for key in ("name", "sha256")} if pending else None
+        if pending and pending_entry != entry:
             raise ValueError("Требуется завершить прежнюю атомарную доставку")
         if target.is_symlink() or (target.exists() and (not target.is_file() or sha(target) != expected)):
             raise ValueError(f"Конфликт с существующим файлом {target}")
-        if target.exists() and current != entry and pending != entry:
+        if target.exists() and current != entry and pending_entry != entry:
             # Не присваиваем неизвестный пользовательский файл очистке.
             print(f"{expected}  {target} (существующий файл сохранён)")
             return
+        if pending and pending.get("temporary"):
+            partial = repo / pending["temporary"]
+            if partial.parent != repo or not re.fullmatch(r"\.rpm-delivery-[0-9a-f]{32}", partial.name):
+                raise ValueError("Несовместимый временный путь реестра доставки")
+            if partial.is_symlink() or partial.exists() and not partial.is_file():
+                raise ValueError("Конфликт временного файла доставки")
+            if partial.exists():
+                partial.unlink()
+                sync_directory(repo)
         if not target.exists():
-            owned["pending"] = entry
+            temporary = repo / (".rpm-delivery-" + secrets.token_hex(16))
+            owned["pending"] = dict(entry, temporary=temporary.name)
             persist()
 
             def copy(stream):
@@ -100,7 +116,7 @@ def deliver(source, expected, repo):
                 if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
                     raise ValueError("SHA256 временного RPM не совпадает")
 
-            atomic_write(target, copy, 0o644)
+            atomic_write(target, copy, 0o644, owned_temp=temporary)
         if sha(target) != expected:
             raise ValueError("SHA256 доставленного RPM не совпадает")
         retired = owned.setdefault("retired", [])

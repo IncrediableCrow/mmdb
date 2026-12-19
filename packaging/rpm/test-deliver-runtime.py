@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Проверка доставки двух реальных runtime RPM в отдельный Git-репозиторий."""
 import hashlib
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -35,8 +36,16 @@ def test(old, new):
         delivery(new, "0" * 64, success=False)
         assert sha(repo / old.name) == sha(old)
         assert not (repo / new.name).exists()
+        # Имитация аварийного прерывания после durable pending и до rename.
+        ledger = repo / ".build/rpm-delivery/delivered.json"
+        state = json.loads(ledger.read_text())
+        partial = repo / (".rpm-delivery-" + "a" * 32)
+        state["x86_64"]["pending"] = dict(name=new.name, sha256=sha(new), temporary=partial.name)
+        ledger.write_text(json.dumps(state))
+        partial.write_bytes(b"partial")
         delivery(new)
         delivery(new)
+        assert not partial.exists()
         assert not (repo / old.name).exists()
         assert sha(repo / new.name) == sha(new)
         assert unrelated.read_bytes() == b"unknown"
