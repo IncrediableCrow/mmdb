@@ -57,12 +57,18 @@ func txCall[T any](c *cluster, ticks []uint64, fn func(context.Context) T) T {
 func transact(c *cluster, leader uint64, id string, req gcs.TransactionRequest, code foundation.Kind) gcs.TransactionOutcome {
 	c.t.Helper()
 	node := c.nodes[leader]
+	started := time.Now()
 	r := txCall(c, []uint64{leader}, func(ctx context.Context) transactionReply {
 		out, err := node.Transact(ctx, gcs.CommandID(id), req)
 		return transactionReply{out, err}
 	})
 	if foundation.Classify(r.err) != code {
-		c.t.Fatalf("%s: %v, требуется %s", id, r.err, code)
+		for i := uint64(1); i <= 3; i++ {
+			if c.nodes[i] != nil {
+				c.t.Logf("%s: member=%d status=%+v", id, i, c.nodes[i].Status())
+			}
+		}
+		c.t.Fatalf("%s: %v, требуется %s (elapsed=%s)", id, r.err, code, time.Since(started))
 	}
 	return r.out
 }
@@ -138,17 +144,32 @@ func (suspected) Suspect(context.Context, gcs.GrantToken) bool { return true }
 
 func txPairLeader(c *cluster, a, b uint64) uint64 {
 	c.t.Helper()
-	var leader uint64
-	c.until([]uint64{a, b}, func() bool {
-		for _, i := range []uint64{a, b} {
-			if c.nodes[i].Status().Role == "StateLeader" {
-				leader = i
-				return true
+	// В snapshot/aborted fixture наблюдались два PreCandidate после
+	// исчерпания числа опросов. Ждём ограниченную фазу реального election
+	// с общей штатной частотой ticks и подтверждённым term на здоровой паре.
+	ctx, cancel := context.WithTimeout(c.ctx, 5*time.Second)
+	defer cancel()
+	previousInterval := c.transactionTickInterval
+	c.transactionTickInterval = 100 * time.Millisecond
+	defer func() { c.transactionTickInterval = previousInterval }()
+	if c.sqlTick.IsZero() {
+		c.sqlTick = time.Now()
+		defer func() { c.sqlTick = time.Time{} }()
+	}
+	for ctx.Err() == nil {
+		for _, pair := range [][2]uint64{{a, b}, {b, a}} {
+			leader, follower := c.nodes[pair[0]].Status(), c.nodes[pair[1]].Status()
+			term, err := c.stores[pair[0]].Term(leader.Applied)
+			if leader.Role == "StateLeader" && err == nil && term == leader.Term &&
+				follower.Leader == leader.Member && follower.Term == leader.Term && follower.Applied >= leader.Applied {
+				return pair[0]
 			}
 		}
-		return false
-	})
-	return leader
+		c.stepSQL()
+		time.Sleep(time.Millisecond)
+	}
+	c.t.Fatalf("не достигнута согласованная election boundary: %v; %v", c.nodes[a].Status(), c.nodes[b].Status())
+	return 0
 }
 
 func completeP4(c *cluster, leader, other uint64, token gcs.GrantToken, prefix string) {
