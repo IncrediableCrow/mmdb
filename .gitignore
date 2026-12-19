@@ -46,3 +46,5 @@ core.*
 /raft/
 /snapshots/
 /archive/
+# Атомарная доставка квалифицированных RPM
+/.rpm-delivery-*

@@ -48,3 +48,6 @@ for manifest in build-provenance.json postgres-build.json; do
  python3 -m json.tool "$out/artifacts/$manifest" >/dev/null
 done
 (cd "$out/artifacts"; sha256sum build-provenance.json postgres-build.json > MANIFEST-SHA256SUMS)
+
+# Доставка выполняется отдельно, после applicable qualification.
+echo "После квалификации: python3 packaging/rpm/deliver-runtime.py '$runtime' --qualified-sha256 <SHA256>"
