@@ -24,6 +24,20 @@ type transactionReply struct {
 
 func txCall[T any](c *cluster, ticks []uint64, fn func(context.Context) T) T {
 	c.t.Helper()
+	// После выбора первоначального лидера общий Raft clock должен идти
+	// одинаково для всех живых участников. Ускоренные ticks одного
+	// лидера во время асинхронного fsync искусственно теряют quorum,
+	// тогда как lease follower остаётся замороженным.
+	if c.sqlTick.IsZero() {
+		c.sqlTick = time.Now()
+		defer func() { c.sqlTick = time.Time{} }()
+	}
+	// В продуктовом локальном профиле tick равен 100 ms. При 25 ms
+	// check-quorum истекал за 250 ms во время наблюдавшегося fsync/CPU
+	// contention; сохраняем исходный deadline каждой команды.
+	previousInterval := c.transactionTickInterval
+	c.transactionTickInterval = 100 * time.Millisecond
+	defer func() { c.transactionTickInterval = previousInterval }()
 	ctx, cancel := context.WithTimeout(c.ctx, 900*time.Millisecond)
 	defer cancel()
 	result := make(chan T, 1)

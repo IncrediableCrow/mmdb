@@ -61,14 +61,15 @@ func (n *network) isolate(member uint64, enabled bool) {
 }
 
 type cluster struct {
-	t          *testing.T
-	ctx        context.Context
-	root, kind string
-	net        network
-	nodes      [5]*gcs.Service
-	stores     [5]*Store
-	tickStride int
-	sqlTick    time.Time
+	t                       *testing.T
+	ctx                     context.Context
+	root, kind              string
+	net                     network
+	nodes                   [5]*gcs.Service
+	stores                  [5]*Store
+	tickStride              int
+	sqlTick                 time.Time
+	transactionTickInterval time.Duration
 }
 
 func newCluster(t *testing.T, kind string) *cluster {
@@ -154,7 +155,11 @@ func (c *cluster) deliver(allow func(*pb.Message) bool) {
 func (c *cluster) stepSQL() {
 	c.deliver(nil)
 	now := time.Now()
-	if now.Sub(c.sqlTick) >= 25*time.Millisecond {
+	interval := c.transactionTickInterval
+	if interval == 0 {
+		interval = 25 * time.Millisecond
+	}
+	if now.Sub(c.sqlTick) >= interval {
 		c.sqlTick = now
 		for i := uint64(1); i <= 3; i++ {
 			if c.nodes[i] != nil {
