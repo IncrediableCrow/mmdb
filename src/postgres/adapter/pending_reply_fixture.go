@@ -19,6 +19,13 @@ import (
 // Повтор использует исходные байты, grant и intent того же backend.
 func (p *Probe) dropPendingReply(ctx context.Context, node *gcs.Service, live gcs.TransactionOutcome,
 	decided gcs.RecoveryDecision, reads []writeset.ReadDependency) bool {
+	// Отдельный A fault control. Production сборка не содержит этот код.
+	if dir := os.Getenv("MMDB_TEST_RESTART_CLOSE_REPLY_DROP"); dir != "" && !live.VariantB &&
+		os.Remove(filepath.Join(dir, strconv.FormatUint(uint64(p.Origin.Member), 10))) == nil {
+		p.Logger.Info("restart_close_decide_reply_dropped", "id", live.ID, "allocation", live.SplitFloor.Execution.Allocation,
+			"index", decided.Outcome.DecisionIndex, "sequence", decided.Outcome.Sequence)
+		return true
+	}
 	dir := os.Getenv("MMDB_TEST_P123_REPLY_DROP")
 	if dir == "" || !live.VariantB || live.PendingPredecessor.Receipt.ID == "" || node == nil {
 		return false

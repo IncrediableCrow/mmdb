@@ -12,6 +12,7 @@ import (
 )
 
 const (
+	MaintainRestartClose TransactionOperation = "maintenance-restart-close"
 	MaintainDrain        TransactionOperation = "maintenance-drain"
 	MaintainAuthorize    TransactionOperation = "maintenance-authorize"
 	MaintainExecute      TransactionOperation = "maintenance-execute"
@@ -34,13 +35,14 @@ type StopAuthority struct {
 }
 
 type LifecycleRequest struct {
-	Stop                StopAuthority     `json:",omitzero"`
-	AllocationAfter     protocol.MemberID `json:",omitempty"`
-	Allocate            MemberBinding     `json:",omitzero"`
-	LegacyFloor         protocol.MemberID `json:",omitempty"`
-	ArchiveDeltaVersion uint32            `json:",omitempty"`
-	Database            string            `json:",omitempty"`
-	Through             uint64            `json:",omitempty"`
+	RecoveryAllocations [executionDomains]uint64 `json:",omitzero"`
+	Stop                StopAuthority            `json:",omitzero"`
+	AllocationAfter     protocol.MemberID        `json:",omitempty"`
+	Allocate            MemberBinding            `json:",omitzero"`
+	LegacyFloor         protocol.MemberID        `json:",omitempty"`
+	ArchiveDeltaVersion uint32                   `json:",omitempty"`
+	Database            string                   `json:",omitempty"`
+	Through             uint64                   `json:",omitempty"`
 	ID                  string
 	Receiver            Origin
 	Checkpoint          string
@@ -51,6 +53,7 @@ type LifecycleRequest struct {
 }
 
 type MaintenanceLease struct {
+	RestartClose    bool              `json:",omitempty"`
 	Stop            StopAuthority     `json:",omitzero"`
 	AllocationAfter protocol.MemberID `json:",omitempty"`
 	Binding         MemberBinding     `json:",omitzero"`
@@ -90,7 +93,7 @@ func (s *transactionState) draining(id protocol.MemberID) bool {
 
 func lifecycleOperation(op TransactionOperation) bool {
 	switch op {
-	case ActivateArchiveDelta, AcknowledgeArchiveDelta, RecordArchiveAnchor, RetireActiveArchive, AcknowledgeOutcomeArchive, PublishRetentionBaseline, RetireMWS, RefreshRetention, RetireCheckpoint, LimitRecoveryDelivery, MaintainDrain, MaintainAuthorize, MaintainCancel, MaintainExecute, MaintainComplete, AuthorizeReplacement, CancelReplacement, CompleteReplacement, PinRecovery, ReleaseRecovery, CancelRecovery:
+	case ActivateArchiveDelta, AcknowledgeArchiveDelta, RecordArchiveAnchor, RetireActiveArchive, AcknowledgeOutcomeArchive, PublishRetentionBaseline, RetireMWS, RefreshRetention, RetireCheckpoint, LimitRecoveryDelivery, MaintainRestartClose, MaintainDrain, MaintainAuthorize, MaintainCancel, MaintainExecute, MaintainComplete, AuthorizeReplacement, CancelReplacement, CompleteReplacement, PinRecovery, ReleaseRecovery, CancelRecovery:
 		return true
 	}
 	return false
@@ -266,6 +269,15 @@ func (s *transactionState) lifecycle(id Identity, index uint64, q TransactionReq
 			}
 		}
 		s.maintenance = nil
+	case MaintainRestartClose:
+		if !IsClosureRecoveryID(l.ID) || s.lifecycleUsed(l.ID) || s.historyBytes >= budget {
+			return reject("lifecycle_capacity_or_reuse")
+		}
+		if code := s.restartClosePrerequisites(id, q.Origin, l.Stop, l.Health, l.RecoveryAllocations); code != "" {
+			return reject(code)
+		}
+		s.maintenance = &MaintenanceLease{ID: l.ID, Target: q.Origin, Phase: "STOP_EXECUTING", Index: index, Stop: l.Stop, RestartClose: true}
+		s.usedLifecycle[l.ID] = true
 	case MaintainDrain:
 		if s.maintenance != nil {
 			if s.maintenance.ID == l.ID && s.maintenance.Target == q.Origin && s.maintenance.Stop == l.Stop {
@@ -302,6 +314,9 @@ func (s *transactionState) lifecycle(id Identity, index uint64, q TransactionReq
 			(old.Stop.Runtime != 0 && l.Stop.Runtime <= old.Stop.Runtime) ||
 			(old.Phase == "STOP_EXECUTING" && old.Stop.Postmaster == l.Stop.Postmaster) {
 			return reject("stale_stop_authority")
+		}
+		if old.RestartClose && old.Target != q.Origin {
+			return reject("stale_generation")
 		}
 		if !s.eligible(q.Origin) || s.dependencies(q.Origin.Member) || s.memberExecutionBusy(q.Origin.Member) {
 			return reject("operation_pending")

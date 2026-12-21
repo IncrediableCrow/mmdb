@@ -244,6 +244,9 @@ func (r *cluster) maintenance(ctx context.Context, m *memberRuntime, req Request
 		}
 		op = gcs.MaintainDrain
 	case "stop-check", "stop-execute", "stop-cancel":
+		if lease != nil && lease.RestartClose {
+			return nil, errors.New("managed_recovery_active")
+		}
 		if lease == nil || lease.ID != req.Operation || lease.Target != current.Origin {
 			return nil, errors.New("stale_maintenance")
 		}

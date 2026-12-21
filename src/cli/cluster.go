@@ -170,7 +170,7 @@ func clusterCommand(args []string) error {
 		}
 		return integration.Admin(ctx, c, integration.Request{Action: action, Member: protocol.MemberID(old),
 			NewMember: protocol.MemberID(next), Operation: args[4]}, os.Stdout)
-	case "archive-anchor", "archive-delta-stage", "archive-delta-ack", "archive-fetch", "archive-stage", "archive-retire", "up", "down", "postgres-start", "postgres-stop", "gcs-restart", "compact", "compact-state", "checkpoint", "checkpoint-v2", "checkpoint-v3", "checkpoint-copy-v2", "checkpoint-baseline-v2", "retention-baseline", "restore", "rows", "sst", "sst-v2", "stop-status", "can-stop", "drain", "stop-check", "stop-cancel", "stop-execute", "maintenance", "sst-cancel", "replacement-assess":
+	case "archive-anchor", "archive-delta-stage", "archive-delta-ack", "archive-fetch", "archive-stage", "archive-retire", "up", "down", "postgres-start", "postgres-stop", "gcs-restart", "compact", "compact-state", "checkpoint", "checkpoint-v2", "checkpoint-v3", "checkpoint-copy-v2", "checkpoint-baseline-v2", "retention-baseline", "restore", "rows", "sst", "sst-v2", "recovery-status", "recovery-check", "recovery-repair", "stop-status", "can-stop", "drain", "stop-check", "stop-cancel", "stop-execute", "maintenance", "sst-cancel", "replacement-assess":
 		n := 3
 		switch action {
 		case "checkpoint-v2", "checkpoint-v3":

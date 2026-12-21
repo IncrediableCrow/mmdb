@@ -156,6 +156,19 @@ func (p *Probe) reserveExecution(ctx context.Context, node *gcs.Service, token g
 	return allocated, err
 }
 
+// HasExecutionClosureEvidence проверяет только сохранённый exact token.
+// Возраст или состояние соединения не заменяют post-lock evidence.
+func (p *Probe) HasExecutionClosureEvidence(token gcs.ExecutionToken) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, saved := range p.executionClosures {
+		if saved == token {
+			return true
+		}
+	}
+	return false
+}
+
 // RetryExecutionClosures доводит уже полученное свидетельство освобождения
 // locks через существующий цикл runtime. Неопределённый ответ не освобождает
 // домен и не заменяет token новой попыткой.

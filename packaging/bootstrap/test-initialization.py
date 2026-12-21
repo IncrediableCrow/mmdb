@@ -42,6 +42,9 @@ def main():
     parser.add_argument("--upgrade-prefix", type=Path, help="Действительный второй RPM prefix")
     parser.add_argument("--upgrade-rollback", action="store_true")
     parser.add_argument("--upgrade-extended", action="store_true", help="Дополнительные process-level checkpoints")
+    parser.add_argument("--closure-recovery", action="store_true")
+    parser.add_argument("--closure-commits", type=int, default=64)
+    parser.add_argument("--closure-prewarm", type=int, default=59)
     args = parser.parse_args()
     if args.prestop_recovery:
         assert args.prestop, "planned S1 требует pre-stop fixture"
@@ -52,6 +55,11 @@ def main():
     prefix = args.prefix.resolve()
     root = args.work.resolve()
     root.mkdir(mode=0o755)
+    if args.closure_recovery:
+        fault = root / "closure-fault"
+        fault.mkdir(mode=0o755)
+        shutil.chown(fault, user="nobody", group="nobody")
+        os.environ["MMDB_TEST_RESTART_CLOSE_REPLY_DROP"] = str(fault)
     if args.no_ssh_path:
         assert args.native
         tools = root / "native-path"
@@ -411,13 +419,47 @@ def main():
             old = admin(1, "status")["Global"]["RequiredWatermark"]
             assert all(sql(i, "SELECT id,amount,token FROM accounts ORDER BY id", True) == "" for i in (1,2,3))
             expected = {}
+            confirmed = set()
+            unknown = set()
             def ordinary(i, key, members=None):
                 wait_all(members)
                 token = str(uuid.uuid4())
                 amount = i
-                out = sql(i, f"BEGIN;\nINSERT INTO accounts(id,shard,amount,token) VALUES({key},1,{amount},'{token}');\nCOMMIT;")
+                statement = f"BEGIN;\nINSERT INTO accounts(id,shard,amount,token) VALUES({key},1,{amount},'{token}');\nCOMMIT;"
+                if args.closure_recovery:
+                    attempt = sp.run(sql_argv(i)+["-v", "VERBOSITY=verbose"], input=statement+"\n",
+                                     text=True, capture_output=True, timeout=60)
+                    if attempt.returncode != 0:
+                        # Единственная попытка SQL. Для UNKNOWN продолжаем
+                        # измерение только после сверки точного эффекта на
+                        # всех доступных участниках. Итоговый MWS lookup ниже.
+                        print("ordinary unexpected outcome",json.dumps({"key":key,"member":i,
+                              "token":token,"stderr":attempt.stderr,"stdout":attempt.stdout}),flush=True)
+                        if "40003:" not in attempt.stderr:
+                            raise RuntimeError(f"ordinary COMMIT failed at key {key}")
+                        deadline = time.monotonic() + 90
+                        while time.monotonic() < deadline:
+                            try:
+                                if all(sql(v, f"SELECT amount,token FROM accounts WHERE id={key}", True) == f"{amount}|{token}"
+                                       for v in (members or active_members)):
+                                    break
+                            except sp.SubprocessError:
+                                pass
+                            time.sleep(.5)
+                        else:
+                            raise RuntimeError(f"UNKNOWN без полного применённого эффекта: {key}")
+                        unknown.add(key)
+                        expected[key] = (amount,token,i)
+                        print("ordinary UNKNOWN reconciled physical effect",key,flush=True)
+                        return False
+                    out = attempt.stdout.strip()
+                    print("ordinary confirmed",json.dumps({"key":key,"member":i,"token":token}),flush=True)
+                else:
+                    out = sql(i, statement)
                 assert out.splitlines()[-1] == "COMMIT", out
+                confirmed.add(key)
                 expected[key] = (amount,token,i)
+                return True
             for i in (1,2,3):
                 ordinary(i, 100+i)
             # Штатный restart всех runtime; повторный init не выполняется.
@@ -497,8 +539,126 @@ def main():
                                       "original_xid": row["FullTransactionID"], "member": origin["Member"],
                                       "digest": bytes(row["Fingerprint"]).hex()}), flush=True)
                 assert seen == set(expected)
-                print(f"{label}: {len(expected)} ordinary COMMIT и exact canonical MWS", flush=True)
+                print(f"{label}: {len(expected)} agreed COMMIT и exact canonical MWS", flush=True)
+                if args.closure_recovery:
+                    print("closure workload accounting",json.dumps({"agreed":len(expected),
+                          "confirmed":len(confirmed),"unknown":len(unknown)}),flush=True)
             verify_effects("I24/I30/I31/I33/I36 PASS")
+            if args.closure_recovery:
+                sys.path.insert(0,str(prefix / "libexec"))
+                import initialize as init_module
+                import managed_recovery
+                from types import SimpleNamespace
+                initial_archive=admin(1,"retention-status")["ArchiveThrough"]
+                for key in range(1000,1000+args.closure_prewarm):
+                    ordinary(1+(key%3),key)
+                target=2
+                token=str(uuid.uuid4())
+                key=2000
+                (fault / str(target)).touch()
+                damaged=sp.run(sql_argv(target)+["-v","VERBOSITY=verbose"],
+                    input=f"BEGIN;\nINSERT INTO accounts(id,shard,amount,token) VALUES({key},1,{target},'{token}');\nCOMMIT;\n",
+                    text=True,capture_output=True,timeout=60)
+                assert damaged.returncode!=0 and not (fault / str(target)).exists(), damaged
+                print("C05/C07 lost applied Decide response:",damaged.stderr,flush=True)
+                expected[key]=(target,token,target)
+                unknown.add(key)
+                deadline=time.monotonic()+120
+                while time.monotonic()<deadline:
+                    try:
+                        observed=admin(target,"recovery-status",target)
+                        if observed["SafeToRecover"]: break
+                    except sp.SubprocessError: pass
+                    time.sleep(.5)
+                else: raise RuntimeError("restart-close applicable evidence не достигнуто")
+                assert len(observed["Allocations"])==1
+                allocation=observed["Allocations"][0]
+                assert allocation["Outcome"]["Decision"]=="COMMIT" and allocation["Outcome"]["Released"]
+                assert allocation["State"]=="RELEASED_CLOSURE_PENDING"
+                before=admin(1,"retention-status")
+                assert before["ActiveTransaction"], before
+                print("C05/C07/C21 unresolved allocation",json.dumps(observed),flush=True)
+                denied=admin(target,"can-stop",target)
+                assert not denied["allowed"], denied
+                print("P17 normal pre-stop assessment blocked",denied,flush=True)
+                stop_id="stop-closure-"+uuid.uuid4().hex
+                denied=sp.run([ctl,"prepare-stop","--config",configs[target-1],"--operation-id",stop_id,"--json"],
+                              capture_output=True,text=True,timeout=60)
+                assert denied.returncode!=0 and not json.loads(denied.stdout)["allowed"],denied
+                stop_state=admin(target,"maintenance",target)["Maintenance"]
+                if stop_state:
+                    assert stop_state["ID"]==stop_id and stop_state["Phase"]=="DRAINING",stop_state
+                    cancelled=sp.run([ctl,"cancel-stop","--config",configs[target-1],"--operation-id",stop_id,"--json"],
+                                     capture_output=True,text=True,timeout=30)
+                    assert cancelled.returncode==0,cancelled
+                print("P17 actual prepare-stop refused open allocation",denied.stdout,flush=True)
+                wait_all()
+                real=init_module.command
+                def service_command(argv,**kwargs):
+                    if str(argv[0])!="systemctl": return real(argv,**kwargs)
+                    if argv[1]=="show": return "LoadState=loaded"
+                    assert argv[1]=="restart",argv
+                    # Реальные процессы; systemd manager в этом fixture отсутствует.
+                    admin(target,"stop")
+                    assert workers[target-1].wait(timeout=45)==0
+                    assert ordinary(1,2001,[1,3]), "healthy pair ACK не получен"
+                    print("C22 healthy pair COMMIT",flush=True)
+                    workers[target-1]=start_member(target)
+                    return ""
+                init_module.command=service_command
+                started=time.monotonic()
+                try:
+                    result,code=managed_recovery.manage(SimpleNamespace(config=configs[target-1],recovery_action="repair"))
+                    assert code==0 and result["state"]=="RESTART_REQUESTED",result
+                finally:
+                    init_module.command=real
+                wait_all()
+                deadline=time.monotonic()+120
+                while time.monotonic()<deadline:
+                    try:
+                        recovered=admin(target,"recovery-status",target)
+                        if recovered["State"]=="NONE" and not recovered["Lease"]: break
+                    except sp.SubprocessError: pass
+                    time.sleep(.5)
+                else: raise RuntimeError("restart-close не завершён")
+                assert recovered["Authority"]["Postmaster"]!=observed["Authority"]["Postmaster"]
+                assert recovered["Authority"]["Runtime"]>observed["Authority"]["Runtime"]
+                closure_traces=[]
+                for logfile in configs[target-1].parent.glob("runtime*.log"):
+                    for line in logfile.read_text().splitlines():
+                        if "execution_closed_after_postgres_restart" in line:
+                            event=json.loads(line)
+                            if event.get("allocation")==allocation["Token"]["Allocation"]: closure_traces.append(event)
+                assert closure_traces,allocation
+                print("C12/C13/C34 exact restart-close",json.dumps(recovered),"seconds",time.monotonic()-started,flush=True)
+                print("C13 exact applied trace",json.dumps(closure_traces),flush=True)
+                repeat,code=managed_recovery.manage(SimpleNamespace(config=configs[target-1],recovery_action="repair"))
+                assert code==0 and repeat["state"]=="NONE",repeat
+                # Три независимые транзакции с новыми ключами, без повторов
+                # SQL. Для C38 нужен хотя бы один настоящий клиентский ACK.
+                origin_acks = [ordinary(target,key) for key in (2002,2003,2004)]
+                assert any(origin_acks), "ordinary ACK восстановленного origin не получен"
+                print("C38 recovered origin ACKs",sum(origin_acks),flush=True)
+                for key in range(3000,3000+max(0,args.closure_commits-len(expected))):
+                    ordinary(1+(key%3),key)
+                deadline=time.monotonic()+120
+                while time.monotonic()<deadline:
+                    archive=admin(1,"retention-status")
+                    if archive["ArchiveThrough"]>initial_archive: break
+                    time.sleep(.5)
+                else: raise RuntimeError("automatic retention after restart-close не достигнут")
+                print("C37 archive",archive["ArchiveThrough"],flush=True)
+                verify_effects("C38/C39 restart-close recovery PASS")
+                for i in active_members:
+                    admin(i,"stop")
+                    assert workers[i-1].wait(timeout=45)==0
+                for i in active_members: workers[i-1]=start_member(i)
+                verify_effects("C40 full restart PASS")
+                for i in active_members:
+                    historical_key=hashlib.sha256(b"mmdb-infra-test:baseline:1").hexdigest()[:32]
+                    historical=json.loads(sql(i,f"SELECT mmdb_client.transaction_status('{historical_key}');"))
+                    assert historical["decision"]=="COMMIT" and historical["completion"]=="RELEASED",historical
+                print("C40 historical lookup PASS",flush=True)
             if args.upgrade_prefix:
                 # Только process-level fixture: service mask и native systemd
                 # проверяются отдельно. Команды Raft, PGDATA, подпись, WAL,

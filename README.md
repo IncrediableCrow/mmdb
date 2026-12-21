@@ -155,7 +155,7 @@ MMDB_POSTGRES_VARIANT=p122a P1_PROFILE=p13 python3 scripts/build.py source
 PG_SOURCE_ARCHIVE="$PWD/.build/p122a-p13/postgresql-18.4.tar.bz2" packaging/rpm/build.sh
 cd .build/p13/rpm/artifacts
 sha256sum -c SHA256SUMS
-sudo dnf install ./mmdb-runtime-p13-0.1.0-0.8.p13.el10."$(uname -m)".rpm
+sudo dnf install ./mmdb-runtime-p13-0.1.0-0.9.p13.el10."$(uname -m)".rpm
 rpm -V mmdb-runtime-p13
 ```
 
@@ -545,3 +545,44 @@ systemctl stop mmdb
 JSON версии 1 содержит `allowed`, `operation_id`, `cluster_id`, `node` (member ID), `state`, `reason`, `membership_epoch`, `agreed_index` (при наличии lease), `available_voters`, `remaining_voters` и `required_voters`. Неизвестные counts возвращаются как null. Состояния `DRAINING`, `PREPARED`, `EXECUTING`, `CANCELLED`, `INACTIVE`, `NONE` и `UNKNOWN` описывают границы согласованной операции. Exit codes 0 — успешное действие или наблюдение; 1 — отказ; 2 — неверные аргументы; 3 — недоступен authoritative результат; 4 — неопределённый исход мутации. При коде 4 сохраняйте operation ID и сверяйте `stop-status --operation-id` перед повтором. `INACTIVE` означает, что идентификатор уже использован и lease завершён; повторное исполнение запрещено. Причины включают `STOP_ALREADY_RESERVED`, `SURVIVOR_NOT_READY`, `RECOVERY_IN_PROGRESS`, `CLOSURE_OR_TRANSACTION_PENDING`, `DRAIN_TIMEOUT`, `STALE_AUTHORITY`, `STOP_ALREADY_EXECUTING`, `INSUFFICIENT_QUORUM` и `OPERATION_UNKNOWN`.
 
 Плановая остановка требует двух оставшихся участника с подтверждённым released prefix и доступным recovery material. Во время остановки здоровая пара может выполнять обычные транзакции. Retention ограничен активным maintenance lease; действующие лимиты истории остаются применимыми. Сервис systemd по-прежнему поддерживает аварийный shutdown в существующей fault model. Внешняя система обязана выполнять непосредственно проверенное разрешение и исключать произвольно отложенное использование старых результатов. SIGKILL, выключение хоста и игнорирование протокола внешней системой находятся вне согласования плановых остановок.
+
+## Управляемое восстановление execution closure
+
+После согласованного COMMIT пользователь может получить UNKNOWN, если
+ответ потерян. Не повторяйте пользовательский SQL: authoritative outcome
+и historical lookup сохраняют исходное решение. Completion workers
+продолжают exact retry, ordered apply, receipts и strict RELEASE. Если
+исходное post-lock evidence потеряно, открытый execution domain может
+препятствовать retention и плановой остановке.
+
+```sh
+mmdbctl recovery status --json
+mmdbctl recovery check --json
+sudo mmdbctl recovery repair --json
+```
+
+Status показывает локальные согласованные allocations, outcome, RELEASE,
+действующий lease и readiness проверки. Check выполняет те же проверки
+без запуска restart. Repair требует работающий systemd manager и явное
+решение оператора, прерывает локальные соединения. Только при exact
+RELEASED COMMIT для всех открытых domains локального voter, отсутствии
+незавершённых immutable obligations, recovery pins и конкурирующего
+maintenance, а также двух healthy survivor proof разрешается согласованная
+остановка. Здоровая пара сохраняет возможность COMMIT. Runtime и
+PostgreSQL запускаются в прежнем профиле с сохранённой PGDATA. Новый
+runtime и postmaster, согласованный revoke и applicable READY необходимы
+для exact restart-close. Если сервис уже аварийно остановлен, штатный
+`systemctl start mmdb` продолжает recovery с существующим durable lease.
+
+Потеря quorum или недостаточная authority означает безопасный отказ;
+дождитесь восстановления quorum и повторите status/check. Repair
+не выполняется автоматически по timeout, возрасту allocation или EOF.
+Для потерянного evidence до Decide, незавершённых pending COMMIT,
+другой generation, replacement или incompatible profile требуется
+применимый штатный completion/recovery. Повторный запуск repair после
+закрытия не инициирует лишний restart.
+
+Новая команда recovery требует одинаковой версии MMDB всех voters.
+Поддержанный ранее offline upgrade между версиями 0.7 и 0.8
+сохранён. Переход на runtime с новым recovery command и downgrade
+с него требуют отдельной compatibility qualification.

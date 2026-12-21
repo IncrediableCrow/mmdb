@@ -1,6 +1,6 @@
 Name: mmdb-runtime-p13
 Version: 0.1.0
-Release: 0.8.p13%{?dist}
+Release: 0.9.p13%{?dist}
 Summary: MMDB PostgreSQL 18.4 ABI 5 packaging candidate
 License: PostgreSQL AND MIT AND Apache-2.0 AND BSD-3-Clause
 Source0: mmdb-p13-%{version}.tar.gz
@@ -66,6 +66,7 @@ install -D -m 0755 packaging/bootstrap/mmdbctl "%{buildroot}/usr/bin/mmdbctl"
 install -D -m 0644 packaging/bootstrap/mmdb.conf "%{buildroot}/etc/mmdb/mmdb.conf"
 install -D -m 0644 packaging/bootstrap/membership.py "%{buildroot}%{product_prefix}/libexec/membership.py"
 install -D -m 0644 packaging/bootstrap/offline_upgrade.py "%{buildroot}%{product_prefix}/libexec/offline_upgrade.py"
+install -D -m 0644 packaging/bootstrap/managed_recovery.py "%{buildroot}%{product_prefix}/libexec/managed_recovery.py"
 install -D -m 0644 packaging/bootstrap/versions.py "%{buildroot}%{product_prefix}/libexec/versions.py"
 install -D -m 0644 packaging/bootstrap/initialize.py "%{buildroot}%{product_prefix}/libexec/initialize.py"
 install -D -m 0644 packaging/systemd/mmdb.service "%{buildroot}/usr/lib/systemd/system/mmdb.service"

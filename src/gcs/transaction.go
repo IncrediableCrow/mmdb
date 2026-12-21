@@ -305,13 +305,16 @@ func decodeTransaction(value string) (TransactionRequest, error) {
 
 	switch request.Operation {
 	case ActivateArchiveDelta, AcknowledgeArchiveDelta, RecordArchiveAnchor, RetireActiveArchive, AcknowledgeOutcomeArchive, PublishRetentionBaseline, RetireMWS, RefreshRetention, RetireCheckpoint, LimitRecoveryDelivery, AttestCheckpoint, AttestRetentionCheckpoint, PublishCheckpointCopy, RegisterTransaction, RegisterAndAdmit, RegisterGeneration, PublishReadiness, AttestLearner, RequestAdmission, ChooseDecision, ResolveTransaction, CancelUngrantedRegistration, PublishApplyReceipt, ReleaseAdmission,
-		MaintainDrain, MaintainAuthorize, MaintainCancel, MaintainExecute, MaintainComplete, AuthorizeReplacement, CancelReplacement, CompleteReplacement, PinRecovery, ReleaseRecovery, CancelRecovery:
+		MaintainRestartClose, MaintainDrain, MaintainAuthorize, MaintainCancel, MaintainExecute, MaintainComplete, AuthorizeReplacement, CancelReplacement, CompleteReplacement, PinRecovery, ReleaseRecovery, CancelRecovery:
 	default:
 		return request, fmt.Errorf("несовместимая операция транзакции")
 	}
+	if l := request.Lifecycle; l != nil && l.RecoveryAllocations != ([executionDomains]uint64{}) && request.Operation != MaintainRestartClose {
+		return request, fmt.Errorf("несовместимые recovery allocations")
+	}
 	if l := request.Lifecycle; l != nil && l.Stop != (StopAuthority{}) {
 		switch request.Operation {
-		case MaintainDrain, MaintainAuthorize, MaintainCancel, MaintainExecute, MaintainComplete:
+		case MaintainRestartClose, MaintainDrain, MaintainAuthorize, MaintainCancel, MaintainExecute, MaintainComplete:
 		default:
 			return request, fmt.Errorf("несовместимое stop authority")
 		}

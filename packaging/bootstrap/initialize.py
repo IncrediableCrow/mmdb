@@ -1078,6 +1078,8 @@ def main():
     init.add_argument("--dry-run", action="store_true")
     agent = subs.add_parser("init-agent")
     agent.add_argument("--lock", action="store_true")
+    recovery = subs.add_parser("recovery")
+    recovery.add_argument("recovery_action", choices=["status", "check", "repair"])
     for action in STOP_ACTIONS:
         sub = subs.add_parser(action)
         sub.add_argument("--operation-id")
@@ -1137,6 +1139,9 @@ def main():
         elif args.action in ("versions", "upgrade", "upgrade-status", "rollback"):
             import versions
             result, code = versions.manage(args)
+        elif args.action == "recovery":
+            import managed_recovery
+            result, code = managed_recovery.manage(args)
         elif args.action in STOP_ACTIONS:
             result, code = planned_stop(args)
         elif args.action in ("add", "remove", "replace"):
@@ -1148,7 +1153,7 @@ def main():
             print("VERSION                 ARCH      STATUS")
             for item in result["installed"]:
                 print(f"{item['version']:<23} {item.get('architecture', 'unknown'):<9} {item['status']}")
-        elif args.json or args.action in ("health", "upgrade", "upgrade-status", "rollback") or args.action in STOP_ACTIONS:
+        elif args.json or args.action in ("health", "upgrade", "upgrade-status", "rollback", "recovery") or args.action in STOP_ACTIONS:
             print(json.dumps(result, indent=2, ensure_ascii=False))
         elif args.action in ("status", "nodes"):
             print(f"Cluster: {result.get('cluster_id') or '—'}")

@@ -89,6 +89,8 @@ func (r *cluster) memberCommand(ctx context.Context, m *memberRuntime, req Reque
 		return r.recordArchiveAnchor(ctx, m)
 	}
 	switch req.Action {
+	case "recovery-status", "recovery-check", "recovery-repair":
+		return r.closureRecovery(ctx, m, req)
 	case "stop-status", "can-stop", "drain", "stop-check", "stop-cancel", "maintenance", "stop-execute":
 		return r.maintenance(ctx, m, req)
 	}
