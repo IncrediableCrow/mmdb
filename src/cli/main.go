@@ -39,7 +39,7 @@ func main() {
 				os.Exit(1)
 			}
 			return
-		case "init", "init-agent", "status", "health", "nodes", "add", "remove", "replace", "can-stop", "prepare-stop", "cancel-stop", "stop-status", "execute-stop":
+		case "init", "init-agent", "status", "health", "nodes", "add", "remove", "replace", "can-stop", "prepare-stop", "cancel-stop", "stop-status", "execute-stop", "versions", "upgrade", "upgrade-status", "rollback":
 			exe, err := os.Executable()
 			if err == nil {
 				exe, err = filepath.EvalSymlinks(exe)

@@ -39,6 +39,9 @@ def main():
     parser.add_argument("--retention", action="store_true", help="Ограниченный ordinary workload до automatic retention")
     parser.add_argument("--prestop", action="store_true", help="Конкурентные согласованные остановки и возврат")
     parser.add_argument("--prestop-recovery", action="store_true", help="S1 после согласованной остановки с сохранением прежнего PGDATA")
+    parser.add_argument("--upgrade-prefix", type=Path, help="Действительный второй RPM prefix")
+    parser.add_argument("--upgrade-rollback", action="store_true")
+    parser.add_argument("--upgrade-extended", action="store_true", help="Дополнительные process-level checkpoints")
     args = parser.parse_args()
     if args.prestop_recovery:
         assert args.prestop, "planned S1 требует pre-stop fixture"
@@ -496,6 +499,258 @@ def main():
                 assert seen == set(expected)
                 print(f"{label}: {len(expected)} ordinary COMMIT и exact canonical MWS", flush=True)
             verify_effects("I24/I30/I31/I33/I36 PASS")
+            if args.upgrade_prefix:
+                # Только process-level fixture: service mask и native systemd
+                # проверяются отдельно. Команды Raft, PGDATA, подпись, WAL,
+                # installation record и config publication настоящие.
+                target_prefix = args.upgrade_prefix.resolve()
+                sys.path.insert(0, str(target_prefix / "libexec"))
+                from initialize import Agent, digest, save
+                import offline_upgrade as upgrade
+                from versions import compare, inventory, installation_status
+                original_prefix = prefix
+
+                def change_version(target, label, key_base):
+                    nonlocal ctl, prefix, internal
+                    before = [sql(i, "SELECT system_identifier FROM pg_control_system()", True)
+                              for i in active_members]
+                    release_before = admin(1, "status")["Global"]["RequiredWatermark"]
+                    identity_before = admin(1, "replacement-status")["Membership"]
+                    protected = {}
+                    for i in active_members:
+                        a = Agent(configs[i-1])
+                        original = json.loads(a.config.read_text())
+                        protected[i] = (original, hashlib.sha256((a.ctrl / "launch.json").read_bytes()).digest(),
+                            {key: hashlib.sha256(Path(original["node"][key]).read_bytes()).digest()
+                             for key in ("ca", "certificate", "key")})
+                    artifacts = compare(prefix, target)
+                    active_link = root / (label + "-active")
+                    active_link.symlink_to(prefix)
+                    listed = inventory(prefix.parent, active_link)
+                    assert any(v["version"] == prefix.name and v["status"] == "ACTIVE" for v in listed)
+                    assert any(v["version"] == target.name and v["status"] == "INSTALLED" for v in listed)
+                    active_link.unlink()
+                    print("U01/U02 installed inventory PASS", flush=True)
+                    # Реальный открытый SQL удерживает execution permission.
+                    with sp.Popen(sql_argv(1), stdin=sp.PIPE, stdout=sp.PIPE,
+                                  stderr=sp.PIPE, text=True, bufsize=1) as active:
+                        active.stdin.write(f"BEGIN;\nINSERT INTO accounts(id,shard,amount,token) VALUES(99999,1,1,'{uuid.uuid4()}');\n")
+                        active.stdin.flush()
+                        assert [active.stdout.readline().strip(), active.stdout.readline().strip()] == ["BEGIN", "INSERT 0 1"]
+                        try:
+                            first = Agent(configs[0])
+                            cfg = json.loads(first.config.read_text())
+                            try:
+                                upgrade.preflight(first, cfg, prefix, target, artifacts)
+                            except RuntimeError as err:
+                                assert "operation_pending" in str(err) or "CLUSTER_NOT_READY" in str(err), str(err)
+                            else:
+                                raise AssertionError("upgrade preflight разрешён при открытом SQL")
+                        finally:
+                            active.stdin.write("ROLLBACK;\n")
+                            active.stdin.flush()
+                            active.stdin.close()
+                            assert active.wait(timeout=20) == 0, active.stderr.read()
+                    print("U11 active SQL refused PASS", flush=True)
+                    wait_all()
+                    checked = []
+                    for i in active_members:
+                        a = Agent(configs[i-1])
+                        checked.append(upgrade.preflight(a, json.loads(a.config.read_text()), prefix, target, artifacts))
+                    checked_bundle = root / (label + "-checked.json")
+                    save(checked_bundle, checked)
+                    common_checked = checked[0]["payload"]["common"]
+                    upgrade.validate_bundle(checked_bundle, json.loads(Agent(configs[0]).config.read_text()), common_checked, "CHECKED")
+                    invalid = root / (label + "-invalid.json")
+                    save(invalid, checked[:2] + [checked[0]])
+                    try:
+                        upgrade.validate_bundle(invalid, json.loads(Agent(configs[0]).config.read_text()), common_checked, "CHECKED")
+                    except RuntimeError:
+                        pass
+                    else:
+                        raise AssertionError("принят duplicate voter")
+                    if args.upgrade_extended:
+                        altered = json.loads(checked_bundle.read_text())
+                        data = bytearray(base64.b64decode(altered[0]["signature"]))
+                        data[0] ^= 1
+                        altered[0]["signature"] = base64.b64encode(data).decode()
+                        tampered = root / (label + "-tampered.json")
+                        save(tampered, altered)
+                        try:
+                            upgrade.validate_bundle(tampered, json.loads(Agent(configs[0]).config.read_text()), common_checked, "CHECKED")
+                        except RuntimeError:
+                            pass
+                        else:
+                            raise AssertionError("принята изменённая подпись")
+                    print("U05 signed preflight and duplicate proof refusal PASS", flush=True)
+                    # Только вызовы systemctl адаптированы к реальным
+                    # supervisor processes стенда. Все стадии продукта,
+                    # подписи, RSM, storage и installation record настоящие.
+                    real_command = upgrade.command
+                    selected = 1
+
+                    def service_command(argv, **kwargs):
+                        if str(argv[0]) != "systemctl":
+                            return real_command(argv, **kwargs)
+                        action = argv[1]
+                        if action == "show":
+                            return "LoadState=loaded"
+                        if action == "mask":
+                            upgrade.MASK.symlink_to("/dev/null")
+                        elif action == "unmask":
+                            upgrade.MASK.unlink()
+                        elif action == "stop":
+                            if workers[selected-1].poll() is None:
+                                admin(selected, "stop")
+                                assert workers[selected-1].wait(timeout=45) == 0
+                        elif action == "start":
+                            if workers[selected-1].poll() is not None:
+                                workers[selected-1] = start_member(selected)
+                        elif action != "daemon-reload":
+                            raise AssertionError(action)
+                        return ""
+
+                    def stage(i, proofs, *, operation=None, prepare=False, stop=False, activate=False, cancel=False):
+                        nonlocal selected
+                        selected = i
+                        agent = Agent(configs[i-1])
+                        upgrade.ACTIVE = configs[i-1].parent / "active-fixture"
+                        upgrade.MASK = configs[i-1].parent / "mask-fixture"
+                        if not upgrade.ACTIVE.is_symlink():
+                            upgrade.ACTIVE.symlink_to(prefix)
+                        conf = json.loads(agent.config.read_text())
+                        args_stage = SimpleNamespace(config=configs[i-1], prepare=prepare, stop=stop,
+                                                     activate=activate, cancel=cancel, operation_id=operation,
+                                                     proofs=proofs)
+                        result, code = upgrade.run(args_stage, agent, conf, source_version, target, artifacts)
+                        assert code == 0, result
+                        return result
+
+                    source_version = prefix
+                    upgrade.command = service_command
+                    try:
+                        if args.upgrade_extended:
+                            first_reservation = stage(1, checked_bundle, prepare=True)
+                            cancelled = stage(1, checked_bundle, operation=first_reservation["operation_id"], cancel=True)
+                            assert cancelled["state"] == "CANCELLED"
+                            wait_all()
+                            print("Upgrade cancellation before stop PASS", flush=True)
+                        prepared = []
+                        operation = None
+                        for i in active_members:
+                            if args.upgrade_extended and i == 2:
+                                try:
+                                    stage(i, checked_bundle, prepare=True)
+                                except RuntimeError as err:
+                                    assert "CONFLICTING_UPGRADE_INTENT" in str(err), str(err)
+                                else:
+                                    raise AssertionError("конкурирующий upgrade получил окно")
+                                loser = Agent(configs[i-1])
+                                assert json.loads((loser.ctrl / "offline-upgrade.json").read_text())["phase"] == "CANCELLED"
+                            result = stage(i, checked_bundle, operation=operation, prepare=True)
+                            operation = result["operation_id"]
+                            prepared.append(result["proof"])
+                        bundle = root / (label + "-prepared.json")
+                        save(bundle, prepared)
+                        repeated = stage(1, checked_bundle, operation=operation, prepare=True)
+                        assert repeated["operation_id"] == operation
+                        denied = sp.run([ctl, "prepare-stop", "--config", configs[1], "--json"],
+                                        capture_output=True, text=True, timeout=30)
+                        assert denied.returncode != 0 and not json.loads(denied.stdout)["allowed"]
+                        first = Agent(configs[0])
+                        journal = json.loads((first.ctrl / "offline-upgrade.json").read_text())
+                        try:
+                            upgrade.offline_command(first, journal, "upgrade-offline-window")
+                        except RuntimeError:
+                            pass
+                        else:
+                            raise AssertionError("offline проверка разрешена для работающего runtime")
+                        print("U17/U20 conflicting operation and runtime lock PASS", flush=True)
+                        record_paths = [Path(protected[i][0]["state_dir"]) / "installation.json" for i in active_members]
+                        before_records = [hashlib.sha256(p.read_bytes()).digest() for p in record_paths]
+                        stopped = [stage(i, bundle, stop=True)["proof"] for i in active_members]
+                        assert [hashlib.sha256(p.read_bytes()).digest() for p in record_paths] == before_records
+                        print("U21 offline validation preserves installation record PASS", flush=True)
+                        stopped_bundle = root / (label + "-stopped.json")
+                        save(stopped_bundle, stopped)
+                        # Потеря ответа сразу после durable publication.
+                        first = Agent(configs[0])
+                        journal = json.loads((first.ctrl / "offline-upgrade.json").read_text())
+                        if args.upgrade_extended:
+                            upgrade.ACTIVE = configs[0].parent / "active-fixture"
+                            upgrade.ACTIVE.unlink()
+                            upgrade.ACTIVE.symlink_to(root / "unrelated-prefix")
+                            try:
+                                upgrade.transition(first, journal, first.ctrl / "offline-upgrade.json")
+                            except RuntimeError as err:
+                                assert "ACTIVE_VERSION_MISMATCH" in str(err), str(err)
+                            else:
+                                raise AssertionError("неизвестный active prefix перезаписан")
+                            assert hashlib.sha256(record_paths[0].read_bytes()).digest() == before_records[0]
+                            upgrade.ACTIVE.unlink()
+                            upgrade.ACTIVE.symlink_to(source_version)
+                        upgrade.offline_command(first, journal, "upgrade-offline")
+                        if args.upgrade_extended:
+                            active_path = configs[0].parent / "active-fixture"
+                            observed = installation_status(first, json.loads(first.config.read_text()), active_path, journal)
+                            assert not observed["installation_consistent"] and observed["active"] == source_version.name
+                            assert observed["recorded"] == target.name and observed["configured"] == source_version.name
+                            print("U23 interrupted record/config/active reporting PASS", flush=True)
+                        installed = [stage(i, stopped_bundle)["proof"] for i in active_members]
+                        repeated = stage(1, stopped_bundle)
+                        assert repeated["state"] == "INSTALLED", repeated
+                        print("U19/U22 exact installation publication retry PASS", flush=True)
+                        installed_bundle = root / (label + "-installed.json")
+                        save(installed_bundle, installed)
+                        if args.upgrade_extended and target.name.endswith("0.8.p13.el10"):
+                            result = sp.run(["runuser", "-u", user, "--", target / "bin/mmdbctl", "operate", configs[0]],
+                                            text=True, capture_output=True, timeout=15)
+                            assert result.returncode == 78 and "offline upgrade" in result.stderr, result.stderr
+                            print("U25 startup before all installed proof refused PASS", flush=True)
+                        prefix, ctl = target, target / "bin/mmdbctl"
+                        internal = [json.loads(c.read_text()) for c in configs_runtime]
+                        for i in active_members:
+                            result = stage(i, installed_bundle, activate=True)
+                            assert result["state"] == "START_REQUESTED"
+                    finally:
+                        upgrade.command = real_command
+                        for i in active_members:
+                            agent = Agent(configs[i-1])
+                            (Path("/run") / ("mmdb-upgrade-lock-" + digest(str(agent.root))[:24])).unlink(missing_ok=True)
+                    wait_all()
+                    assert [sql(i, "SELECT system_identifier FROM pg_control_system()", True)
+                            for i in active_members] == before
+                    assert admin(1, "status")["Global"]["RequiredWatermark"] == release_before
+                    assert admin(1, "replacement-status")["Membership"] == identity_before
+                    for i in active_members:
+                        a = Agent(configs[i-1])
+                        original, launch_digest, certificates = protected[i]
+                        assert json.loads(a.config.read_text()) == dict(original, postgres_prefix=str(target / "pg"))
+                        assert hashlib.sha256((a.ctrl / "launch.json").read_bytes()).digest() == launch_digest
+                        assert all(hashlib.sha256(Path(original["node"][key]).read_bytes()).digest() == value
+                                   for key, value in certificates.items())
+                    print("U38 config, TLS and profile preserved PASS", flush=True)
+                    for i in active_members:
+                        ordinary(i, key_base+i)
+                    verify_effects(label + " exact reconciliation")
+                    for i in active_members:
+                        historical_key = hashlib.sha256(b"mmdb-infra-test:baseline:1").hexdigest()[:32]
+                        historical = json.loads(sql(i, f"SELECT mmdb_client.transaction_status('{historical_key}');"))
+                        assert historical["decision"] == "COMMIT" and historical["completion"] == "RELEASED"
+                    print(label, "PASS process-level offline transition; systemd NOT_RUN", flush=True)
+
+                change_version(target_prefix, "U18-upgrade", 200)
+                if args.upgrade_extended:
+                    for i in active_members:
+                        admin(i, "stop")
+                        assert workers[i-1].wait(timeout=45) == 0
+                    for i in active_members:
+                        workers[i-1] = start_member(i)
+                    wait_all()
+                    verify_effects("U35 full restart after upgrade PASS")
+                if args.upgrade_rollback and not args.upgrade_extended:
+                    change_version(original_prefix, "U30-rollback-after-commit", 300)
+
             if args.prestop:
                 def stop_cli(i, action, operation=None):
                     argv = [ctl, action, "--config", configs[i-1], "--json"]
@@ -675,6 +930,8 @@ def main():
                 ordinary(2,106)
             if args.recovery or args.retention:
                 verify_effects("Дополнительная exact reconciliation PASS")
+            if args.upgrade_prefix and args.upgrade_extended and args.upgrade_rollback:
+                change_version(original_prefix, "U30-rollback-after-commit", 300)
             if args.replacement:
                 assert args.native and args.existing_certs
                 work = root / "4"

@@ -155,13 +155,96 @@ MMDB_POSTGRES_VARIANT=p122a P1_PROFILE=p13 python3 scripts/build.py source
 PG_SOURCE_ARCHIVE="$PWD/.build/p122a-p13/postgresql-18.4.tar.bz2" packaging/rpm/build.sh
 cd .build/p13/rpm/artifacts
 sha256sum -c SHA256SUMS
-sudo dnf install ./mmdb-runtime-p13-0.1.0-0.5.p13.el10."$(uname -m)".rpm
+sudo dnf install ./mmdb-runtime-p13-0.1.0-0.8.p13.el10."$(uname -m)".rpm
 rpm -V mmdb-runtime-p13
 ```
 
-Сборка создаёт runtime RPM, matching devel RPM с headers и PGXS, SRPM, manifests и SHA256. Runtime prefix версионный, `/opt/mmdb-p13/0.1.0-0.7.p13.el10`. Проверяйте `postgres-build.json` и `build-provenance.json` перед установкой. ABI extension привязан к server SHA256. Для разработки установите devel RPM той же версии.
+Сборка создаёт runtime RPM, matching devel RPM с headers и PGXS, SRPM, manifests и SHA256. Runtime prefix версионный, например `/opt/mmdb-p13/0.1.0-0.8.p13.el10`. Проверяйте `postgres-build.json` и `build-provenance.json` перед установкой. ABI extension привязан к server SHA256. Для разработки установите devel RPM той же версии.
 
-Установка и удаление RPM не выполняют bootstrap и не удаляют пользовательские state directories. Остановите runtime штатным способом перед удалением. Offline upgrade поддерживает проверенную замену совместимой extension при побайтно неизменном server binary и остановке всех runtime. Проверяйте совместимость через `mmdbctl cluster upgrade-offline` с точными старыми и новыми config и SHA256. Rolling upgrade и downgrade после несовместимого изменения persisted state не квалифицированы. RPM устанавливает unified systemd unit, конфигурацию по умолчанию и CLI в PATH. При первой установке единственной версии на чистой системе RPM создаёт ссылку active. Установка последующих версий сохраняет существующий выбор и не запускает сервис.
+Установка и удаление RPM сохраняют пользовательские state directories. RPM устанавливает unified systemd unit, конфигурацию по умолчанию и CLI в PATH. При первой установке единственной версии на чистой системе RPM создаёт ссылку active. Для последующих версий применяется отдельная процедура [offline upgrade](#offline-upgrade-и-rollback).
+
+## Offline upgrade и rollback
+
+Для перехода с версии 0.1.0-0.7.p13.el10 на 0.1.0-0.8.p13.el10
+предусмотрено полное административное окно трёх исходных voters с
+профилем multimaster. Сравниваются фактические SHA256 server, extension
+и runtime, manifest PostgreSQL 18.4, hook ABI 5, protocol и форматы
+snapshot. Для иных пар версий, другого membership и другого SQL
+профиля требуется отдельная квалификация. Native systemd qualification
+этой процедуры остаётся открытой.
+
+На каждом сервере установите новый пакет рядом с прежним через
+`rpm -i`, предварительно установив его runtime dependencies.
+`rpm -U` может удалить прежний versioned prefix. Для side-by-side
+установки не используйте автоматическую замену NEVR через DNF.
+
+```sh
+sudo rpm -i ./mmdb-runtime-p13-0.1.0-0.8.p13.el10."$(uname -m)".rpm
+/opt/mmdb-p13/0.1.0-0.8.p13.el10/bin/mmdbctl versions --json
+```
+
+При первом переходе административный CLI вызывается из целевой версии,
+поскольку исходный активный CLI ещё не содержит команд обновления.
+Ниже `ctl` обозначает этот путь. Все стадии выполняются локально на
+каждом сервере под root. Management plane при полной остановке runtime
+недоступен, поэтому внешняя инфраструктура передаёт между серверами
+только подписанные JSON свидетельства. SSH и передача private keys не
+требуются.
+
+```sh
+ctl=/opt/mmdb-p13/0.1.0-0.8.p13.el10/bin/mmdbctl
+sudo "$ctl" upgrade --check --to 0.1.0-0.8.p13.el10 --json > checked.json
+```
+
+Каждый из трёх результатов содержит `proof`. Соберите соответствующий
+bundle из трёх файлов, полученных с разных voters. Подписи проверяются
+по действующим сертификатам кластера. Пример сборки bundle средствами
+Python 3:
+
+```sh
+python3 -c 'import json,sys; print(json.dumps([json.load(open(p))["proof"] for p in sys.argv[1:]]))'     checked-1.json checked-2.json checked-3.json > checked-all.json
+```
+
+1. На одном voter выполните `sudo "$ctl" upgrade --prepare --to 0.1.0-0.8.p13.el10 --proofs checked-all.json --json`.
+   Полученный `operation_id` передайте двум другим voters, которые выполняют
+   ту же команду с `--operation-id ID`. Согласованный drain закрывает новые
+   execution permissions, завершая существующие immutable obligations.
+   Каждый voter сохраняет точное окно и persistent systemd mask.
+2. Соберите три `PREPARED` proof по тому же правилу в `prepared-all.json`.
+   На каждом сервере выполните `sudo "$ctl" upgrade --stop --proofs prepared-all.json --json`.
+   После остановки проверяются runtime lock, отсутствие postmaster,
+   согласованный snapshot и committed WAL suffix, exact lease и RELEASE.
+3. Соберите три `STOPPED` proof в `stopped-all.json`.
+   На каждом сервере выполните `sudo "$ctl" upgrade --to 0.1.0-0.8.p13.el10 --proofs stopped-all.json --json`.
+   Публикация installation record, внутренней конфигурации и active
+   выполняется под persistent mask. Повтор продолжает тот же переход.
+4. Соберите три `INSTALLED` proof в `installed-all.json`.
+   На каждом сервере выполните `sudo "$ctl" upgrade --activate --proofs installed-all.json --json`.
+   Сервис может быть запущен после проверки установок всех трёх voters.
+   Проверьте согласованное состояние через `mmdbctl upgrade-status --json`
+   и `mmdbctl status --json`. `START_REQUESTED` означает запуск service,
+   `COMPLETED` требует quorum, READY всех voters и закрытый lease.
+
+При прерывании сохраните все полученные proof и повторите ту же стадию.
+`upgrade-status` показывает durable локальный progress, selected active,
+версию в config и installation record отдельно. `installation_consistent=false`
+означает незавершённое переключение. Ошибки
+`UPGRADE_IN_PROGRESS`, `ALL_VOTER_PROOFS_REQUIRED`,
+`CONFLICTING_UPGRADE_INTENT`, `INCOMPATIBLE_PERSISTED_STATE` и
+`ARTIFACT_INTEGRITY_FAILURE` требуют устранения соответствующего
+препятствия. До стадии остановки доступна отмена
+`upgrade --cancel` с прежним target, сначала на владельце согласованного
+lease, затем на остальных. Если часть voters уже остановлена,
+продолжайте согласованную операцию.
+
+После полного запуска допускается проверка обратного перехода к исходной
+версии: `sudo "$ctl" rollback --check --to 0.1.0-0.7.p13.el10 --json`.
+Для rollback используются те же стадии и evidence с командой
+`rollback` и прежним target. Смена программы сохраняет пользовательские
+данные и согласованные COMMIT. Rollback частично опубликованного
+перехода до запуска ещё не квалифицирован. Не удаляйте активный RPM,
+преждевременно не снимайте mask и не запускайте старый runtime напрямую.
+После завершения окна удаляйте только неактивный NEVR.
 
 ## Развёртывание
 
@@ -332,10 +415,7 @@ sudo journalctl -u mmdb -f
 ```
 
 Первая команда предназначена для первоначального выбора версии.
-При обновлении устанавливайте новые версии side-by-side, проверяйте
-совместимость offline upgrade и меняйте ссылку только по отдельному
-решению после штатной остановки. RPM сохраняет существующую ссылку, не выполняет bootstrap и не перезапускает runtime. Не удаляйте
-выбранную версию до завершения остановки и выбора совместимой установки.
+При обновлении используйте описанную ниже процедуру offline upgrade. RPM сохраняет существующий выбор версии, пользовательские данные и конфигурацию.
 
 Серверные opt-in flags задаются в `/etc/mmdb/runtime.conf`. По умолчанию
 они выключены. Для уже подготовленного archive перенесите в этот файл

@@ -1086,6 +1086,19 @@ def main():
     for action in ("add", "remove", "replace"):
         sub = subs.add_parser(action)
         sub.add_argument("hosts", nargs=2 if action == "replace" else 1)
+    for action in ("versions", "upgrade-status"):
+        subs.add_parser(action)
+    for action in ("upgrade", "rollback"):
+        sub = subs.add_parser(action)
+        sub.add_argument("--check", action="store_true")
+        sub.add_argument("--to")
+        stages = sub.add_mutually_exclusive_group()
+        stages.add_argument("--prepare", action="store_true")
+        stages.add_argument("--stop", action="store_true")
+        stages.add_argument("--activate", action="store_true")
+        stages.add_argument("--cancel", action="store_true")
+        sub.add_argument("--operation-id")
+        sub.add_argument("--proofs")
     for sub in subs.choices.values():
         sub.add_argument("--config", default=DEFAULT)
         sub.add_argument("--json", action="store_true")
@@ -1121,6 +1134,9 @@ def main():
             return 0
         if args.action == "init":
             result, code = initialize(args), 0
+        elif args.action in ("versions", "upgrade", "upgrade-status", "rollback"):
+            import versions
+            result, code = versions.manage(args)
         elif args.action in STOP_ACTIONS:
             result, code = planned_stop(args)
         elif args.action in ("add", "remove", "replace"):
@@ -1128,7 +1144,11 @@ def main():
             result, code = membership.change(args), 0
         else:
             result, code = local_status(args, args.action)
-        if args.json or args.action == "health" or args.action in STOP_ACTIONS:
+        if args.action == "versions" and not args.json:
+            print("VERSION                 ARCH      STATUS")
+            for item in result["installed"]:
+                print(f"{item['version']:<23} {item.get('architecture', 'unknown'):<9} {item['status']}")
+        elif args.json or args.action in ("health", "upgrade", "upgrade-status", "rollback") or args.action in STOP_ACTIONS:
             print(json.dumps(result, indent=2, ensure_ascii=False))
         elif args.action in ("status", "nodes"):
             print(f"Cluster: {result.get('cluster_id') or '—'}")

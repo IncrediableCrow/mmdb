@@ -1,6 +1,6 @@
 Name: mmdb-runtime-p13
 Version: 0.1.0
-Release: 0.7.p13%{?dist}
+Release: 0.8.p13%{?dist}
 Summary: MMDB PostgreSQL 18.4 ABI 5 packaging candidate
 License: PostgreSQL AND MIT AND Apache-2.0 AND BSD-3-Clause
 Source0: mmdb-p13-%{version}.tar.gz
@@ -65,6 +65,8 @@ cp -a .p13-payload/. "%{buildroot}%{product_prefix}/"
 install -D -m 0755 packaging/bootstrap/mmdbctl "%{buildroot}/usr/bin/mmdbctl"
 install -D -m 0644 packaging/bootstrap/mmdb.conf "%{buildroot}/etc/mmdb/mmdb.conf"
 install -D -m 0644 packaging/bootstrap/membership.py "%{buildroot}%{product_prefix}/libexec/membership.py"
+install -D -m 0644 packaging/bootstrap/offline_upgrade.py "%{buildroot}%{product_prefix}/libexec/offline_upgrade.py"
+install -D -m 0644 packaging/bootstrap/versions.py "%{buildroot}%{product_prefix}/libexec/versions.py"
 install -D -m 0644 packaging/bootstrap/initialize.py "%{buildroot}%{product_prefix}/libexec/initialize.py"
 install -D -m 0644 packaging/systemd/mmdb.service "%{buildroot}/usr/lib/systemd/system/mmdb.service"
 install -D -m 0644 packaging/systemd/mmdb-sysusers.conf "%{buildroot}/usr/lib/sysusers.d/mmdb.conf"
@@ -86,6 +88,36 @@ fi
 if [ -d /run/systemd/system ]; then
     /usr/bin/systemctl daemon-reload || :
 fi
+
+%preun
+# RPM -U/erase не должен удалять выбранный installation prefix.
+if [ "$(readlink -f /etc/mmdb/active 2>/dev/null || :)" = "%{product_prefix}" ]; then
+    echo 'Активная версия MMDB: сначала завершите offline upgrade' >&2
+    exit 1
+fi
+# Пока состояние transition не опубликовано на всех voters, оба prefix
+# служат доказательствами exact retry и должны оставаться установленными.
+python3 - "%{product_prefix}" <<'PYGUARD' || exit 1
+import json
+import sys
+from pathlib import Path
+try:
+    defaults = json.loads(Path("/etc/mmdb/mmdb.conf").read_text())
+    path = Path(defaults["state_root"]) / "initialization/offline-upgrade.json"
+    try:
+        journal = json.loads(path.read_text())
+    except FileNotFoundError:
+        sys.exit(0)
+    if journal["phase"] not in ("START_REQUESTED", "COMPLETED", "CANCELLED"):
+        prefixes = {str(Path(journal[name]["postgres_prefix"]).parent)
+                    for name in ("old_config", "new_config")}
+        if sys.argv[1] in prefixes:
+            sys.exit("MMDB upgrade in progress")
+except FileNotFoundError:
+    sys.exit(0)
+except (OSError, ValueError, KeyError) as error:
+    sys.exit("MMDB installation state: " + str(error))
+PYGUARD
 
 %postun
 if [ -d /run/systemd/system ]; then

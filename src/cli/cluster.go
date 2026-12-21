@@ -64,7 +64,24 @@ func clusterCommand(args []string) error {
 			os.Exit(code)
 		}
 		return nil
-	case "upgrade-offline":
+	case "upgrade-artifact-check":
+		if len(args) != 2 {
+			return errors.New("лишние аргументы")
+		}
+		return integration.ProbeUpgradeInstallation(ctx, c)
+	case "upgrade-offline-window":
+		if len(args) != 2 {
+			return errors.New("ожидается exact window evidence в stdin")
+		}
+		var window struct {
+			Lease   gcs.MaintenanceLease
+			Release uint64
+		}
+		if err := json.NewDecoder(os.Stdin).Decode(&window); err != nil {
+			return err
+		}
+		return integration.CheckOfflineWindow(c, window.Lease, window.Release)
+	case "upgrade-offline", "upgrade-offline-check":
 		if len(args) != 7 {
 			return errors.New("ожидаются новый config и четыре SHA-256 прежнего и нового артефактов")
 		}
@@ -72,7 +89,11 @@ func clusterCommand(args []string) error {
 		if err != nil {
 			return err
 		}
-		return integration.UpgradeOffline(ctx, c, next, [4]string{args[3], args[4], args[5], args[6]})
+		hashes := [4]string{args[3], args[4], args[5], args[6]}
+		if action == "upgrade-offline-check" {
+			return integration.CheckOfflineUpgrade(ctx, c, next, hashes)
+		}
+		return integration.UpgradeOffline(ctx, c, next, hashes)
 	case "validate", "bootstrap", "run", "status", "capabilities", "stop", "replacement-status", "retention-status":
 		if len(args) != 2 {
 			return errors.New("лишние аргументы")

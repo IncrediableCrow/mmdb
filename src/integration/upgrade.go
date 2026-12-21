@@ -32,6 +32,15 @@ func (c Config) lockOfflineRuntime() (*os.File, error) {
 // UpgradeOffline меняет только локальную установку. Все участники должны
 // находиться в одном административном окне остановки.
 func UpgradeOffline(ctx context.Context, old, next Config, hashes [4]string) error {
+	return upgradeOffline(ctx, old, next, hashes, true)
+}
+
+// CheckOfflineUpgrade проверяет остановленную установку без публикации record.
+func CheckOfflineUpgrade(ctx context.Context, old, next Config, hashes [4]string) error {
+	return upgradeOffline(ctx, old, next, hashes, false)
+}
+
+func upgradeOffline(ctx context.Context, old, next Config, hashes [4]string, publish bool) error {
 	if os.Geteuid() == 0 {
 		return errors.New("upgrade выполняется непривилегированным владельцем")
 	}
@@ -101,6 +110,9 @@ func UpgradeOffline(ctx context.Context, old, next Config, hashes [4]string) err
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if !publish {
+		return nil
+	}
 	saved.Version, saved.Previous = 1, prior
 	saved.Config, saved.Artifact = next, target
 	return publishInstallation(old.Directory, saved)
@@ -159,4 +171,39 @@ func syncPath(path string) error {
 	}
 	defer dir.Close()
 	return dir.Sync()
+}
+
+// CheckOfflineWindow проверяет отсутствие runtime и postmaster и точное
+// согласованное окно на всех локальных хранилищах.
+func CheckOfflineWindow(c Config, lease gcs.MaintenanceLease, release uint64) error {
+	lock, err := c.lockOfflineRuntime()
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	for _, m := range c.localMembers() {
+		if _, err := os.Lstat(c.memberPath(m, "data/postmaster.pid")); !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("PGDATA участника %d не остановлена", m.ID)
+		}
+		load := func(pub gcs.OutcomeArchivePublication) ([]byte, error) {
+			return readSnapshotArchiveMaterial(c.memberPath(m, "outcome-archive"), pub)
+		}
+		if err := storage.ValidateOfflineWindow(c.memberPath(m, "raft"), c.id(m), load, lease, release); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ProbeUpgradeInstallation проверяет фактическую загрузку target extension
+// до согласованного прекращения admission. Рабочая PGDATA не используется.
+func ProbeUpgradeInstallation(ctx context.Context, c Config) error {
+	if os.Geteuid() == 0 {
+		return errors.New("проверка выполняется непривилегированным владельцем")
+	}
+	target, err := c.artifact()
+	if err != nil {
+		return err
+	}
+	return probeUpgradeArtifact(ctx, c, target)
 }

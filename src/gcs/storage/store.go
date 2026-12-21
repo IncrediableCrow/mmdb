@@ -320,6 +320,15 @@ func decode(data []byte, value any) error {
 
 // ValidateOffline проверяет существующий WAL и snapshot без cleanup и записи.
 func ValidateOffline(dir string, id gcs.Identity, archive gcs.SnapshotArchiveLoader) error {
+	return validateOffline(dir, id, archive, nil, 0)
+}
+
+// ValidateOfflineWindow дополнительно проверяет согласованное окно остановки.
+func ValidateOfflineWindow(dir string, id gcs.Identity, archive gcs.SnapshotArchiveLoader, lease gcs.MaintenanceLease, release uint64) error {
+	return validateOffline(dir, id, archive, &lease, release)
+}
+
+func validateOffline(dir string, id gcs.Identity, archive gcs.SnapshotArchiveLoader, lease *gcs.MaintenanceLease, release uint64) error {
 	lock, err := os.OpenFile(filepath.Join(dir, "lock"), os.O_RDWR|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
 		return err
@@ -342,5 +351,8 @@ func ValidateOffline(dir string, id gcs.Identity, archive gcs.SnapshotArchiveLoa
 		return foundation.Wrap(foundation.IncompatibleVersion, "storage.upgrade.identity", nil)
 	}
 	_, err = buildView(current, nil, archive)
-	return err
+	if err != nil || lease == nil {
+		return err
+	}
+	return gcs.ValidateOfflineWindow(id, current.Snapshot, current.Entries, current.Hard.GetCommit(), archive, *lease, release)
 }

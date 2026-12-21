@@ -149,6 +149,19 @@ func ServeInitializedNode(ctx context.Context, path string) error {
 	if err != nil {
 		return &StartupError{err}
 	}
+	// Пока transition не закончен всеми voters, штатный запуск выбранной
+	// версии остаётся закрытым независимо от наличия quorum.
+	var upgrade struct {
+		Phase string `json:"phase"`
+	}
+	if data, err := os.ReadFile(filepath.Join(d.StateRoot, "initialization", "offline-upgrade.json")); err == nil {
+		if json.Unmarshal(data, &upgrade) != nil || upgrade.Phase != "START_REQUESTED" && upgrade.Phase != "COMPLETED" &&
+			upgrade.Phase != "REQUESTED" && upgrade.Phase != "CANCELLED" {
+			return &StartupError{errors.New("offline upgrade: требуется завершение согласованного окна")}
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return &StartupError{err}
+	}
 	if _, err := os.Stat(d.LegacyConfig); err == nil {
 		// Ранее установленный узел сохраняет прежний config и flags.
 		if _, err := os.Stat(filepath.Join(d.StateRoot, "initialization", "plan.json")); !errors.Is(err, os.ErrNotExist) {
