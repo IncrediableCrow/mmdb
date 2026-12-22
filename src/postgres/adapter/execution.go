@@ -56,6 +56,14 @@ func (p *Probe) trackExecution(conn *net.UnixConn, token gcs.ExecutionToken) (*e
 	return backend, true
 }
 
+// ExecutionActive наблюдает живые tracked execution sessions. Это не
+// доказательство освобождения locks и не заменяет exact RSM closure.
+func (p *Probe) ExecutionActive() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.executionSessions) != 0
+}
+
 func (p *Probe) forgetExecution(backend *executionBackend) {
 	p.mu.Lock()
 	delete(p.executionSessions, backend.token.Allocation)
@@ -185,6 +193,9 @@ func (p *Probe) RetryExecutionClosures(ctx context.Context, node *gcs.Service) {
 			continue
 		}
 		if err := node.CloseExecution(ctx, token); err != nil {
+			continue
+		}
+		if p.dropClosureReply(token) {
 			continue
 		}
 		p.observeP123Close(ctx, node, token)
@@ -335,14 +346,23 @@ func (p *Probe) serveExecution(ctx context.Context, conn *net.UnixConn, reader *
 			continue
 		}
 		if split && xid != 0 && string(data) == fmt.Sprintf("P9/1 COMPLETE %s %d\n", live.ID, xid) {
+			started := time.Now()
 			ack, done := context.WithTimeout(ctx, 4500*time.Millisecond)
 			confirmed := p.clientACK(ack, live.ID)
+			waitError := ack.Err()
 			done()
 			_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
 			if !confirmed {
-				fmt.Fprintln(conn, "P9/1 UNKNOWN")
-			} else if _, err := fmt.Fprintf(conn, "P9/1 ACK %s %d\n", live.ID, xid); err == nil && p.Logger != nil {
-				p.Logger.Info("split_floor_ack", "allocation", token.Allocation, "transaction", live.ID, "xid", xid)
+				_, replyError := fmt.Fprintln(conn, "P9/1 UNKNOWN")
+				if p.Logger != nil {
+					p.Logger.Info("split_floor_completion_unconfirmed", "allocation", token.Allocation, "transaction", live.ID, "xid", xid, "elapsed_us", time.Since(started).Microseconds(), "wait_error", waitError, "reply_error", replyError)
+				}
+			} else if _, err := fmt.Fprintf(conn, "P9/1 ACK %s %d\n", live.ID, xid); p.Logger != nil {
+				if err == nil {
+					p.Logger.Info("split_floor_ack", "allocation", token.Allocation, "transaction", live.ID, "xid", xid)
+				} else {
+					p.Logger.Info("split_floor_ack_delivery_failed", "allocation", token.Allocation, "transaction", live.ID, "xid", xid, "error", err)
+				}
 			}
 			// COMPLETE доказывает освобождение локальных locks. Даже при
 			// UNKNOWN сохраняем свидетельство, а RSM дождётся RELEASE.

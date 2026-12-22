@@ -13,3 +13,5 @@ func (*Probe) dropPendingReply(context.Context, *gcs.Service, gcs.TransactionOut
 	gcs.RecoveryDecision, []writeset.ReadDependency) bool {
 	return false
 }
+
+func (*Probe) dropClosureReply(gcs.ExecutionToken) bool { return false }

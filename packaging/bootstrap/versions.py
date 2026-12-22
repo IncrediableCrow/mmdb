@@ -13,6 +13,18 @@ COMPATIBILITY = ("postgres_version", "hook_abi", "patch_set", "architecture",
                  "postgres_source_sha256", "version_manifest_sha256",
                  "server_sha256", "extension_sha256")
 
+CONTROLLERS = {
+    "0.1.0-0.7.p13.el10": "cd8832f27c8e80a4943f57ec09285bf80c21717142528cb3003cf094f25f79df",
+    "0.1.0-0.8.p13.el10": "7160a56ac75dace92342ef7df6a5abd9a87553871f56d4bf3025cdb572e4ed1b",
+    "0.1.0-0.9.p13.el10": "845cae0b7c9d43d7700a2f0040fe529bb4b1b1c9cff168cb3a7073d50da312ac",
+    "0.1.0-0.10.p13.el10": "7af98e068e7961882eb619bff5964effb6f0232183360c20603e720ab6369bbb",
+}
+UPGRADE_PAIRS = {
+    ("0.1.0-0.7.p13.el10", "0.1.0-0.8.p13.el10"),
+    ("0.1.0-0.8.p13.el10", "0.1.0-0.9.p13.el10"),
+    ("0.1.0-0.9.p13.el10", "0.1.0-0.10.p13.el10"),
+}
+
 
 def sha(path):
     with path.open("rb") as stream:
@@ -64,15 +76,13 @@ def compare(old, target):
     for field in COMPATIBILITY:
         require(prior.get(field) is not None and prior[field] == next_.get(field),
                 "INCOMPATIBLE_PERSISTED_STATE: " + field)
-    # Разрешённые при оценке пары ограничиваются принятым исходным RPM
-    # и текущей административной версией. Совпадения ABI недостаточно.
-    require({old.name, target.name} == {"0.1.0-0.7.p13.el10", "0.1.0-0.8.p13.el10"},
+    # Только фактически проверенные пары и exact controller identities.
+    require((old.name, target.name) in UPGRADE_PAIRS or (target.name, old.name) in UPGRADE_PAIRS,
             "UNQUALIFIED_RUNTIME_PAIR")
-    accepted, candidate = (prior, next_) if old.name == "0.1.0-0.7.p13.el10" else (next_, prior)
-    require(accepted["controller_sha256"] == "cd8832f27c8e80a4943f57ec09285bf80c21717142528cb3003cf094f25f79df"
-            and candidate["controller_sha256"] == "7160a56ac75dace92342ef7df6a5abd9a87553871f56d4bf3025cdb572e4ed1b"
-            and accepted["server_sha256"] == "b6c3b51aaedd22ab92a3c8481535bc3547657756c1dc8ca282a450ba1b8869fd"
-            and accepted["extension_sha256"] == "b51142c83917f14ca54ccd77b1433e4b59fc0eafa142ce3c4f39cfe8286d3a47",
+    require(prior["controller_sha256"] == CONTROLLERS[old.name]
+            and next_["controller_sha256"] == CONTROLLERS[target.name]
+            and prior["server_sha256"] == "b6c3b51aaedd22ab92a3c8481535bc3547657756c1dc8ca282a450ba1b8869fd"
+            and prior["extension_sha256"] == "b51142c83917f14ca54ccd77b1433e4b59fc0eafa142ce3c4f39cfe8286d3a47",
             "UNQUALIFIED_RUNTIME_ARTIFACT")
     return {"source_controller_sha256": prior["controller_sha256"],
             "target_controller_sha256": next_["controller_sha256"],
@@ -154,9 +164,9 @@ def manage(args):
         from offline_upgrade import run
         return run(args, agent, config, source, target, {})
     if args.action == "rollback":
-        require(target_name == "0.1.0-0.7.p13.el10", "ROLLBACK_UNSUPPORTED")
+        require((target_name, source.name) in UPGRADE_PAIRS, "ROLLBACK_UNSUPPORTED")
     else:
-        require(target_name == "0.1.0-0.8.p13.el10", "UNSUPPORTED_UPGRADE_TARGET")
+        require((source.name, target_name) in UPGRADE_PAIRS, "UNSUPPORTED_UPGRADE_TARGET")
     require(target.is_dir(), "TARGET_VERSION_UNAVAILABLE")
     artifacts = compare(source, target)
     result.update(source=source.name, target=target_name, artifacts=artifacts,

@@ -110,13 +110,13 @@ def candidate(agent, request):
     return True
 
 
-def local_admin(agent, action, *args):
+def local_admin(agent, action, *args, timeout=30):
     argv = [CTL, "cluster", action, agent.config, *args]
     uid = agent.root.stat().st_uid
     if os.geteuid() != uid:
         require(os.geteuid() == 0, "требуется локальный администратор")
         argv = ["runuser", "-u", pwd.getpwuid(uid).pw_name, "--", *argv]
-    return json.loads(command(argv, timeout=30))
+    return json.loads(command(argv, timeout=timeout))
 
 
 def replacement_state(agent):

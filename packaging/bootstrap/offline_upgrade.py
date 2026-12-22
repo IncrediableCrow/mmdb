@@ -173,11 +173,63 @@ def offline_command(agent, journal, action):
             return owner_command(agent, [CTL, "cluster", action, paths[1]])
         if action == "upgrade-offline-window":
             common = journal["common"]
-            return owner_command(agent, [CTL, "cluster", action, paths[0]],
-                                 body=json.dumps({"Lease": common["lease"], "Release": common["release"]}))
+            body = json.dumps({"Lease": common["lease"], "Release": common["release"]})
+            # Читаем фактический committed snapshot/WAL также бинарником
+            # назначения, прежде чем публиковать installation record.
+            target_ctl = Path(new["postgres_prefix"]).parent / "bin/mmdbctl"
+            # 0.7 не имеет этого CLI; для принятой пары 0.7/0.8
+            # сохраняется ранее квалифицированный reader управляющей версии.
+            if target_ctl.parent.parent.name != "0.1.0-0.7.p13.el10":
+                owner_command(agent, [target_ctl, "cluster", action, paths[0]], body=body)
+            return owner_command(agent, [CTL, "cluster", action, paths[0]], body=body)
         artifacts = journal["common"]["artifacts"]
         hashes = [artifacts["server_sha256"], artifacts["extension_sha256"]] * 2
         return owner_command(agent, [CTL, "cluster", action, *paths, *hashes])
+
+
+def verify_rollback_window_before_stop(agent, config, target, lease, release):
+    # Проверяем старый reader до остановки любого voter. CURRENT и lock
+    # принадлежат отдельному scratch view; immutable WAL segments/archive
+    # доступны через hard links. Ни один исходный файл не изменяется.
+    source = Path(config["state_dir"])
+    member = config["node"]["member"]
+    original = source / str(member)
+    uid, gid = source.stat().st_uid, source.stat().st_gid
+    with tempfile.TemporaryDirectory(prefix=".rollback-reader-", dir=source) as work:
+        scratch = Path(work)
+        os.chown(scratch, uid, gid)
+        local = scratch / str(member)
+        raft, archive = local / "raft", local / "outcome-archive"
+        for directory in (local, raft, archive):
+            directory.mkdir(mode=0o700)
+            os.chown(directory, uid, gid)
+        current = (original / "raft/CURRENT").read_bytes()
+        require(len(current) > 32 and hashlib.sha256(current[32:]).digest() == current[:32], "INVALID_CURRENT")
+        chain = json.loads(current[32:])
+        require(isinstance(chain, list) and chain and len(chain) == len(set(chain)) and
+                all(isinstance(name, str) and re.fullmatch(r"segment-[0-9]+", name) for name in chain), "INVALID_CURRENT")
+        for name in chain:
+            path = original / "raft" / name
+            require(path.is_file() and not path.is_symlink(), "ROLLBACK_VIEW_CHANGED")
+            os.link(path, raft / name)
+        for path in (original / "outcome-archive").iterdir():
+            if re.fullmatch(r"[0-9a-f]{64}\.(?:v1|v2-stage)", path.name):
+                require(path.is_file() and not path.is_symlink(), "ROLLBACK_VIEW_CHANGED")
+                os.link(path, archive / path.name)
+        for file, body in ((raft / "CURRENT", current), (raft / "lock", b"")):
+            file.write_bytes(body)
+            os.chown(file, uid, gid)
+            os.chmod(file, 0o600)
+        require((original / "raft/CURRENT").read_bytes() == current, "ROLLBACK_VIEW_CHANGED")
+        copy_config = scratch / "config.json"
+        copy_config.write_bytes(canonical(dict(config, state_dir=str(scratch))))
+        os.chown(copy_config, uid, gid)
+        os.chmod(copy_config, 0o600)
+        try:
+            owner_command(agent, [target / "bin/mmdbctl", "cluster", "upgrade-offline-window", copy_config],
+                          body=json.dumps({"Lease": lease, "Release": release}))
+        except (RuntimeError, OSError, subprocess.SubprocessError) as err:
+            raise RuntimeError("INCOMPATIBLE_PERSISTED_STATE: " + str(err)) from err
 
 
 def transition(agent, journal, path):
@@ -346,6 +398,10 @@ def run(args, agent, config, source, target, artifacts):
                         raise
                 require(time.monotonic() < deadline, "UPGRADE_SNAPSHOT_REQUIRED")
                 time.sleep(.25)
+            if (source.name, target.name) in (("0.1.0-0.9.p13.el10", "0.1.0-0.8.p13.el10"),
+                                               ("0.1.0-0.10.p13.el10", "0.1.0-0.9.p13.el10")):
+                # При несовместимости ещё ни один STOPPED proof не выдан.
+                verify_rollback_window_before_stop(agent, config, target, lease, release)
             mask_service()
             lease2, origins2, release2 = observe(agent, config, operation)
             require((lease, origins, release) == (lease2, origins2, release2), "STALE_UPGRADE_WINDOW")

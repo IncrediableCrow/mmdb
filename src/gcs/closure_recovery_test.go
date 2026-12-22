@@ -2,6 +2,7 @@ package gcs
 
 import (
 	"crypto/sha256"
+	"encoding/json"
 	"testing"
 
 	"mmdb/protocol"
@@ -31,6 +32,11 @@ func TestManagedRestartCloseGuard(t *testing.T) {
 		}
 	}
 	check("", [2]uint64{11})
+	for _, stale := range []Origin{{Member: a.Member, Epoch: a.Epoch, Generation: "old"}, {Member: a.Member, Epoch: a.Epoch + 1, Generation: a.Generation}} {
+		if got := s.restartClosePrerequisites(id, stale, auth, health, [2]uint64{11}); got != "stale_stop_authority" {
+			t.Fatalf("устаревшая generation/epoch получила право recovery: %q", got)
+		}
+	}
 	check("restart_close_evidence_insufficient", [2]uint64{12})
 	if s.quiescent() {
 		t.Fatal("обычный prepare-stop не должен пропускать открытый домен")
@@ -52,6 +58,23 @@ func TestManagedRestartCloseGuard(t *testing.T) {
 		t.Fatal("authorization не является closure")
 	}
 	check("maintenance_occupied", [2]uint64{11})
+	// Snapshot сохраняет exceptional lease и точные открытые domains.
+	body, err := json.Marshal(captureSnapshotTransactions(s))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var snapshot snapshotTransactions
+	if err := json.Unmarshal(body, &snapshot); err != nil {
+		t.Fatal(err)
+	}
+	restored := snapshot.restore(s.archive)
+	if restored.maintenance == nil || *restored.maintenance != *s.maintenance || !restored.memberExecutionBusy(a.Member) {
+		t.Fatal("snapshot потерял exceptional reservation или allocation")
+	}
+	competing := TransactionRequest{Operation: MaintainRestartClose, Origin: b, Lifecycle: &LifecycleRequest{ID: "restart-close-other", Stop: auth, RecoveryAllocations: [2]uint64{11}}}
+	if _, reject, _ := restored.lifecycle(id, 21, competing); reject != "maintenance_occupied" {
+		t.Fatalf("конкурирующий recovery после restore: %q", reject)
+	}
 	other := TransactionRequest{Operation: MaintainDrain, Origin: b, Lifecycle: &LifecycleRequest{ID: "stop-other", Stop: auth}}
 	if _, reject, _ := s.lifecycle(id, 21, other); reject != "maintenance_occupied" {
 		t.Fatalf("конкурирующая остановка: %q", reject)

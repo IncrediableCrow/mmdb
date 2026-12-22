@@ -155,7 +155,7 @@ MMDB_POSTGRES_VARIANT=p122a P1_PROFILE=p13 python3 scripts/build.py source
 PG_SOURCE_ARCHIVE="$PWD/.build/p122a-p13/postgresql-18.4.tar.bz2" packaging/rpm/build.sh
 cd .build/p13/rpm/artifacts
 sha256sum -c SHA256SUMS
-sudo dnf install ./mmdb-runtime-p13-0.1.0-0.9.p13.el10."$(uname -m)".rpm
+sudo dnf install ./mmdb-runtime-p13-0.1.0-0.10.p13.el10."$(uname -m)".rpm
 rpm -V mmdb-runtime-p13
 ```
 
@@ -165,13 +165,24 @@ rpm -V mmdb-runtime-p13
 
 ## Offline upgrade и rollback
 
-Для перехода с версии 0.1.0-0.7.p13.el10 на 0.1.0-0.8.p13.el10
-предусмотрено полное административное окно трёх исходных voters с
-профилем multimaster. Сравниваются фактические SHA256 server, extension
-и runtime, manifest PostgreSQL 18.4, hook ABI 5, protocol и форматы
-snapshot. Для иных пар версий, другого membership и другого SQL
-профиля требуется отдельная квалификация. Native systemd qualification
-этой процедуры остаётся открытой.
+Полное административное окно поддерживает квалифицированные пары runtime
+с тремя исходными voters и профилем multimaster. Сравниваются exact SHA256
+server, extension и runtime, manifest PostgreSQL 18.4, hook ABI 5, protocol
+и форматы snapshot. Для иных пар, другого membership и SQL профиля требуется
+отдельная квалификация. Native systemd qualification остаётся открытой.
+
+Локально подтверждены exact offline pairs 0.7↔0.8, 0.8↔0.9 и 0.9↔0.10
+с одинаковыми PostgreSQL 18.4/ABI 5 artifacts. Для управления новой
+парой используется CLI установленной версии 0.10 по versioned prefix.
+Перед rollback 0.9→0.8 или 0.10→0.9 управляющий компонент проверяет старым reader
+immutable snapshot/WAL и archive в согласованном STOP_ALLOWED окне,
+до остановки участников. Если архив содержит `maintenance-restart-close`,
+reader 0.8 возвращает `INCOMPATIBLE_PERSISTED_STATE`. Reader 0.9 поддерживает
+этот тип операции. При отказе проверки rollback запрещён, требуется exact cancellation обычного
+upgrade lease командой `upgrade --cancel` на координаторе, затем отмена
+локальных подготовленных стадий на остальных voters. Целевой runtime
+не активируется. История не переписывается. Native qualification
+и rollback частично опубликованных установок остаются отдельными границами.
 
 На каждом сервере установите новый пакет рядом с прежним через
 `rpm -i`, предварительно установив его runtime dependencies.
@@ -179,12 +190,12 @@ snapshot. Для иных пар версий, другого membership и др
 установки не используйте автоматическую замену NEVR через DNF.
 
 ```sh
-sudo rpm -i ./mmdb-runtime-p13-0.1.0-0.8.p13.el10."$(uname -m)".rpm
-/opt/mmdb-p13/0.1.0-0.8.p13.el10/bin/mmdbctl versions --json
+sudo rpm -i ./mmdb-runtime-p13-0.1.0-0.10.p13.el10."$(uname -m)".rpm
+/opt/mmdb-p13/0.1.0-0.10.p13.el10/bin/mmdbctl versions --json
 ```
 
-При первом переходе административный CLI вызывается из целевой версии,
-поскольку исходный активный CLI ещё не содержит команд обновления.
+Для перехода 0.9↔0.10 административный CLI вызывается из установленного
+prefix 0.10 в обоих направлениях.
 Ниже `ctl` обозначает этот путь. Все стадии выполняются локально на
 каждом сервере под root. Management plane при полной остановке runtime
 недоступен, поэтому внешняя инфраструктура передаёт между серверами
@@ -192,8 +203,8 @@ sudo rpm -i ./mmdb-runtime-p13-0.1.0-0.8.p13.el10."$(uname -m)".rpm
 требуются.
 
 ```sh
-ctl=/opt/mmdb-p13/0.1.0-0.8.p13.el10/bin/mmdbctl
-sudo "$ctl" upgrade --check --to 0.1.0-0.8.p13.el10 --json > checked.json
+ctl=/opt/mmdb-p13/0.1.0-0.10.p13.el10/bin/mmdbctl
+sudo "$ctl" upgrade --check --to 0.1.0-0.10.p13.el10 --json > checked.json
 ```
 
 Каждый из трёх результатов содержит `proof`. Соберите соответствующий
@@ -205,7 +216,7 @@ Python 3:
 python3 -c 'import json,sys; print(json.dumps([json.load(open(p))["proof"] for p in sys.argv[1:]]))'     checked-1.json checked-2.json checked-3.json > checked-all.json
 ```
 
-1. На одном voter выполните `sudo "$ctl" upgrade --prepare --to 0.1.0-0.8.p13.el10 --proofs checked-all.json --json`.
+1. На одном voter выполните `sudo "$ctl" upgrade --prepare --to 0.1.0-0.10.p13.el10 --proofs checked-all.json --json`.
    Полученный `operation_id` передайте двум другим voters, которые выполняют
    ту же команду с `--operation-id ID`. Согласованный drain закрывает новые
    execution permissions, завершая существующие immutable obligations.
@@ -215,7 +226,7 @@ python3 -c 'import json,sys; print(json.dumps([json.load(open(p))["proof"] for p
    После остановки проверяются runtime lock, отсутствие postmaster,
    согласованный snapshot и committed WAL suffix, exact lease и RELEASE.
 3. Соберите три `STOPPED` proof в `stopped-all.json`.
-   На каждом сервере выполните `sudo "$ctl" upgrade --to 0.1.0-0.8.p13.el10 --proofs stopped-all.json --json`.
+   На каждом сервере выполните `sudo "$ctl" upgrade --to 0.1.0-0.10.p13.el10 --proofs stopped-all.json --json`.
    Публикация installation record, внутренней конфигурации и active
    выполняется под persistent mask. Повтор продолжает тот же переход.
 4. Соберите три `INSTALLED` proof в `installed-all.json`.
@@ -238,7 +249,7 @@ lease, затем на остальных. Если часть voters уже о�
 продолжайте согласованную операцию.
 
 После полного запуска допускается проверка обратного перехода к исходной
-версии: `sudo "$ctl" rollback --check --to 0.1.0-0.7.p13.el10 --json`.
+версии: `sudo "$ctl" rollback --check --to 0.1.0-0.9.p13.el10 --json`.
 Для rollback используются те же стадии и evidence с командой
 `rollback` и прежним target. Смена программы сохраняет пользовательские
 данные и согласованные COMMIT. Rollback частично опубликованного
@@ -559,6 +570,7 @@ JSON версии 1 содержит `allowed`, `operation_id`, `cluster_id`, `n
 mmdbctl recovery status --json
 mmdbctl recovery check --json
 sudo mmdbctl recovery repair --json
+sudo mmdbctl recovery repair --wait --timeout 120 --json
 ```
 
 Status показывает локальные согласованные allocations, outcome, RELEASE,
@@ -582,7 +594,19 @@ runtime и postmaster, согласованный revoke и applicable READY н�
 применимый штатный completion/recovery. Повторный запуск repair после
 закрытия не инициирует лишний restart.
 
-Новая команда recovery требует одинаковой версии MMDB всех voters.
-Поддержанный ранее offline upgrade между версиями 0.7 и 0.8
-сохранён. Переход на runtime с новым recovery command и downgrade
-с него требуют отдельной compatibility qualification.
+Для recovery требуется одинаковая версия MMDB всех voters.
+
+При вызове repair без `--wait` exit 0 означает успешное принятие запроса
+или отсутствие работы. `RETRY_PENDING`, `RECOVERING`, `RESTART_REQUESTED`
+могут предшествовать фактическому завершению. `--wait` выполняет bounded
+read-only authoritative polling после подачи запроса. Exit 0 со state
+`COMPLETED` подтверждает applicable READY, отсутствие открытого closure
+и соответствующего recovery lease; для согласованного restart проверяется
+новая runtime/postmaster identity. `--timeout` задаёт секунды ожидания
+после подачи запроса (по умолчанию 120). Exit 5 со state `WAIT_TIMEOUT`
+и observed_state означает, что подтверждение не получено к сроку.
+Операция сохраняется, дополнительный restart не инициируется. Состояние
+можно уточнить через `recovery status --json`.
+При потере ответа управляющей мутации или systemd restart применяется exit 4
+со state `OPERATION_UNKNOWN` либо `RESTART_UNKNOWN`. При `--wait` выполняется
+только чтение authoritative state до применимого подтверждения или timeout.

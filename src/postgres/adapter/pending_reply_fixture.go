@@ -59,3 +59,16 @@ func (p *Probe) dropPendingReply(ctx context.Context, node *gcs.Service, live gc
 	}
 	return true
 }
+
+// Отбрасываем локально полученный ответ уже применённого closure.
+// Exact token остаётся для действующего retry loop.
+func (p *Probe) dropClosureReply(token gcs.ExecutionToken) bool {
+	dir := os.Getenv("MMDB_TEST_CLOSURE_REPLY_DROP")
+	if dir == "" || os.Remove(filepath.Join(dir, strconv.FormatUint(uint64(token.Owner.Member), 10))) != nil {
+		return false
+	}
+	if p.Logger != nil {
+		p.Logger.Info("closure_reply_dropped", "allocation", token.Allocation, "runtime", token.Runtime, "member", token.Owner.Member)
+	}
+	return true
+}

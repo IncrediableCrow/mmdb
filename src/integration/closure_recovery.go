@@ -21,6 +21,8 @@ type closureRecoveryReport struct {
 	LocalWatermark     uint64
 	ClientActive       bool
 	ExactRetryEvidence bool
+	ApplicableReady    bool
+	Origin             gcs.Origin
 }
 
 // Управляющий запрос никогда не создаёт closure. После согласованного
@@ -49,7 +51,9 @@ func (r *cluster) closureRecovery(ctx context.Context, m *memberRuntime, req Req
 	if err != nil {
 		return nil, err
 	}
-	out := closureRecoveryReport{ClosureRecoveryStatus: assessment, State: "NONE", QuorumAvailable: true, HealthySurvivors: len(health), PostgresStopped: m.pgStopped.Load(), LocalWatermark: m.last.LocalWatermark, ClientActive: m.probe != nil && m.probe.ClientActive()}
+	ready := readinessOf(s, m.spec.ID)
+	out := closureRecoveryReport{ClosureRecoveryStatus: assessment, State: "NONE", QuorumAvailable: true, HealthySurvivors: len(health), PostgresStopped: m.pgStopped.Load(), LocalWatermark: m.last.LocalWatermark, ClientActive: m.probe != nil && (m.probe.ClientActive() || m.probe.ExecutionActive()), Origin: origin,
+		ApplicableReady: ready.Ready && ready.Watermark == assessment.Release && m.last.Phase == recovery.Ready && m.last.AgreedReady && m.last.Local == origin && m.last.LocalWatermark == assessment.Release && m.db != nil && authority.Runtime != 0}
 	if len(out.Allocations) > 0 {
 		out.State = "ACTION_REQUIRED"
 		out.RestartRequired = true
@@ -78,7 +82,7 @@ func (r *cluster) closureRecovery(ctx context.Context, m *memberRuntime, req Req
 		if len(out.Allocations) == 0 {
 			return out, nil
 		}
-		if healthErr != nil || m.db == nil || m.last.Phase != recovery.Ready || m.last.Local != origin || m.last.LocalWatermark != s.RequiredWatermark || m.probe == nil || m.probe.ClientActive() {
+		if healthErr != nil || m.db == nil || m.last.Phase != recovery.Ready || m.last.Local != origin || m.last.LocalWatermark != s.RequiredWatermark || m.probe == nil || out.ClientActive {
 			out.Reason = "local_or_survivor_not_ready"
 			return out, nil
 		}

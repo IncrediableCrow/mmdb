@@ -40,10 +40,17 @@ def main():
     parser.add_argument("--prestop", action="store_true", help="Конкурентные согласованные остановки и возврат")
     parser.add_argument("--prestop-recovery", action="store_true", help="S1 после согласованной остановки с сохранением прежнего PGDATA")
     parser.add_argument("--upgrade-prefix", type=Path, help="Действительный второй RPM prefix")
+    parser.add_argument("--upgrade-manager-prefix", type=Path, help="Установленный управляющий CLI для обоих направлений")
     parser.add_argument("--upgrade-rollback", action="store_true")
     parser.add_argument("--upgrade-extended", action="store_true", help="Дополнительные process-level checkpoints")
+    parser.add_argument("--qualify-upgrade-pair", action="store_true", help="Диагностический контроль точной пары RPM")
+    parser.add_argument("--qualify-candidate-controller", help="SHA256 фактически собранного controller 0.10")
     parser.add_argument("--closure-recovery", action="store_true")
     parser.add_argument("--closure-commits", type=int, default=64)
+    parser.add_argument("--closure-interrupt", action="store_true", help="Сохранение exceptional lease после остановки PostgreSQL и exact retry")
+    parser.add_argument("--closure-boundaries", action="store_true", help="Actual active backend и потеря ответа closure")
+    parser.add_argument("--closure-wait-timeout", action="store_true", help="Прерванное ожидание после service stop, затем штатный startup")
+    parser.add_argument("--ordinary-commits", type=int, default=0, help="Серия без fault injection на одном кластере")
     parser.add_argument("--closure-prewarm", type=int, default=59)
     args = parser.parse_args()
     if args.prestop_recovery:
@@ -60,6 +67,10 @@ def main():
         fault.mkdir(mode=0o755)
         shutil.chown(fault, user="nobody", group="nobody")
         os.environ["MMDB_TEST_RESTART_CLOSE_REPLY_DROP"] = str(fault)
+        if args.closure_boundaries:
+            closure_fault=root/"closure-response-fault";closure_fault.mkdir(mode=0o755)
+            shutil.chown(closure_fault,user="nobody",group="nobody")
+            os.environ["MMDB_TEST_CLOSURE_REPLY_DROP"]=str(closure_fault)
     if args.no_ssh_path:
         assert args.native
         tools = root / "native-path"
@@ -421,12 +432,15 @@ def main():
             expected = {}
             confirmed = set()
             unknown = set()
+            refused = set()
             def ordinary(i, key, members=None):
                 wait_all(members)
                 token = str(uuid.uuid4())
                 amount = i
-                statement = f"BEGIN;\nINSERT INTO accounts(id,shard,amount,token) VALUES({key},1,{amount},'{token}');\nCOMMIT;"
-                if args.closure_recovery:
+                reading = "SELECT amount FROM accounts WHERE id=101;\n" if args.ordinary_commits and key % 5 == 0 else ""
+                statement = f"BEGIN;\n{reading}INSERT INTO accounts(id,shard,amount,token) VALUES({key},1,{amount},'{token}');\nCOMMIT;"
+                if args.closure_recovery or args.ordinary_commits or args.qualify_upgrade_pair:
+                    started = time.monotonic()
                     attempt = sp.run(sql_argv(i)+["-v", "VERBOSITY=verbose"], input=statement+"\n",
                                      text=True, capture_output=True, timeout=60)
                     if attempt.returncode != 0:
@@ -434,8 +448,14 @@ def main():
                         # измерение только после сверки точного эффекта на
                         # всех доступных участниках. Итоговый MWS lookup ниже.
                         print("ordinary unexpected outcome",json.dumps({"key":key,"member":i,
-                              "token":token,"stderr":attempt.stderr,"stdout":attempt.stdout}),flush=True)
+                              "token":token,"seconds":time.monotonic()-started,"completed_monotonic":time.monotonic(),"stderr":attempt.stderr,"stdout":attempt.stdout}),flush=True)
                         if "40003:" not in attempt.stderr:
+                            if args.ordinary_commits and any(code+":" in attempt.stderr for code in ("57P03","40001","23505")):
+                                wait_all(members)
+                                assert all(sql(v,f"SELECT id FROM accounts WHERE id={key}",True)=="" for v in (members or active_members))
+                                refused.add(key)
+                                print("ordinary refused, physical effect absent",key,flush=True)
+                                return False
                             raise RuntimeError(f"ordinary COMMIT failed at key {key}")
                         deadline = time.monotonic() + 90
                         while time.monotonic() < deadline:
@@ -453,7 +473,7 @@ def main():
                         print("ordinary UNKNOWN reconciled physical effect",key,flush=True)
                         return False
                     out = attempt.stdout.strip()
-                    print("ordinary confirmed",json.dumps({"key":key,"member":i,"token":token}),flush=True)
+                    print("ordinary confirmed",json.dumps({"key":key,"member":i,"token":token,"seconds":time.monotonic()-started,"completed_monotonic":time.monotonic()}),flush=True)
                 else:
                     out = sql(i, statement)
                 assert out.splitlines()[-1] == "COMMIT", out
@@ -515,9 +535,13 @@ def main():
                 state = Path(internal[0]["state_dir"]) / "1"
                 image = reconcile.snapshot(lambda name: (state/name).read_bytes())
                 records, archived = reconcile.ordered_records(image, old, lambda name: (state/name).read_bytes())
-                assert len(records) == len(expected)
+                commits = [row for row in records.values() if row["Decision"] == "COMMIT"]
+                aborts = [row for row in records.values() if row["Decision"] == "ABORT"]
+                assert len(records) == len(commits)+len(aborts) and len(commits)==len(expected)
+                assert all(not row.get("Material") for row in aborts)
+                if not args.ordinary_commits: assert not aborts
                 seen = set()
-                for row in records.values():
+                for row in commits:
                     assert row["Decision"] == "COMMIT" and row["FullTransactionID"] > 2
                     origin = row["Grant"]["Origin"]
                     binding = row["SplitFloor"]
@@ -540,19 +564,46 @@ def main():
                                       "digest": bytes(row["Fingerprint"]).hex()}), flush=True)
                 assert seen == set(expected)
                 print(f"{label}: {len(expected)} agreed COMMIT и exact canonical MWS", flush=True)
-                if args.closure_recovery:
+                if args.closure_recovery or args.ordinary_commits or args.qualify_upgrade_pair:
                     print("closure workload accounting",json.dumps({"agreed":len(expected),
-                          "confirmed":len(confirmed),"unknown":len(unknown)}),flush=True)
+                          "confirmed":len(confirmed),"unknown":len(unknown),"refused":len(refused),"ordered_aborts":len(aborts)}),flush=True)
             verify_effects("I24/I30/I31/I33/I36 PASS")
             if args.closure_recovery:
                 sys.path.insert(0,str(prefix / "libexec"))
                 import initialize as init_module
                 import managed_recovery
-                from types import SimpleNamespace
                 initial_archive=admin(1,"retention-status")["ArchiveThrough"]
                 for key in range(1000,1000+args.closure_prewarm):
                     ordinary(1+(key%3),key)
                 target=2
+                if args.closure_boundaries:
+                    with sp.Popen(sql_argv(target),stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE,text=True,bufsize=1) as active:
+                        active.stdin.write(f"BEGIN;\nINSERT INTO accounts(id,shard,amount,token) VALUES(99998,1,2,'{uuid.uuid4()}');\n")
+                        active.stdin.flush()
+                        assert [active.stdout.readline().strip(),active.stdout.readline().strip()]==["BEGIN","INSERT 0 1"]
+                        try:
+                            evidence=admin(target,"recovery-status",target)
+                            assert evidence["Allocations"] and evidence["ClientActive"] and not evidence["SafeToRecover"],evidence
+                            denied=admin(target,"recovery-repair",target)
+                            assert denied["Allocations"] and not denied["SafeToRecover"] and not denied["Lease"],denied
+                            print("C18 original backend holds locks: recovery refusal",json.dumps(denied),flush=True)
+                        finally:
+                            active.stdin.write("ROLLBACK;\n");active.stdin.flush();active.stdin.close()
+                            assert active.wait(timeout=20)==0,active.stderr.read()
+                    wait_all()
+                    (closure_fault/str(target)).touch()
+                    ordinary(target,1999)
+                    deadline=time.monotonic()+60
+                    while time.monotonic()<deadline:
+                        if not (closure_fault/str(target)).exists():
+                            status=admin(target,"recovery-status",target)
+                            traces=[json.loads(line) for logfile in configs[target-1].parent.glob("runtime*.log") for line in logfile.read_text().splitlines() if "closure_reply_dropped" in line]
+                            if status["State"]=="NONE" and traces:break
+                        time.sleep(.5)
+                    else:raise RuntimeError("closure exact retry not observed")
+                    closed=[json.loads(line) for logfile in configs[target-1].parent.glob("runtime*.log") for line in logfile.read_text().splitlines() if "execution_closed_after_abort" in line]
+                    assert any(c["allocation"]==traces[-1]["allocation"] for c in closed),traces
+                    print("C03 exact retry after lost closure response",json.dumps(traces),flush=True)
                 token=str(uuid.uuid4())
                 key=2000
                 (fault / str(target)).touch()
@@ -578,6 +629,24 @@ def main():
                 before=admin(1,"retention-status")
                 assert before["ActiveTransaction"], before
                 print("C05/C07/C21 unresolved allocation",json.dumps(observed),flush=True)
+                if args.closure_boundaries:
+                    # Изолированный fault: потеря quorum при exact open allocation.
+                    for i in (1,3):
+                        admin(i,"stop")
+                        assert workers[i-1].wait(timeout=45)==0
+                    blocked=sp.run([ctl,"recovery","repair","--config",configs[target-1],"--json"],capture_output=True,text=True,timeout=45)
+                    assert blocked.returncode!=0 and not json.loads(blocked.stdout).get("safe_to_recover",False),blocked
+                    print("C19 outstanding allocation without quorum",blocked.stdout,flush=True)
+                    for i in (1,3):workers[i-1]=start_member(i)
+                    wait_all()
+                    deadline=time.monotonic()+120
+                    while time.monotonic()<deadline:
+                        restored=admin(target,"recovery-status",target)
+                        if restored["SafeToRecover"]:break
+                        time.sleep(.5)
+                    else:raise RuntimeError("recovery authority not restored")
+                    assert restored["Allocations"][0]["Token"]==allocation["Token"]
+                    print("C20 quorum restored with exact outstanding allocation",json.dumps(restored),flush=True)
                 denied=admin(target,"can-stop",target)
                 assert not denied["allowed"], denied
                 print("P17 normal pre-stop assessment blocked",denied,flush=True)
@@ -599,17 +668,43 @@ def main():
                     if argv[1]=="show": return "LoadState=loaded"
                     assert argv[1]=="restart",argv
                     # Реальные процессы; systemd manager в этом fixture отсутствует.
+                    if args.closure_interrupt:
+                        active_lease=admin(target,"maintenance",target)["Maintenance"]
+                        assert active_lease["RestartClose"] and active_lease["Phase"]=="STOP_EXECUTING",active_lease
+                        denied=sp.run([ctl,"prepare-stop","--config",configs[0],"--json"],capture_output=True,text=True,timeout=30)
+                        assert denied.returncode!=0 and not json.loads(denied.stdout)["allowed"],denied
+                        print("C24 actual concurrent pre-stop refused",denied.stdout,flush=True)
+                        admin(target,"compact-state",target)
+                        state=Path(internal[target-1]["state_dir"])/str(target)
+                        snap=reconcile.snapshot(lambda f:(state/f).read_bytes())
+                        assert snap["Transactions"]["Maintenance"]==active_lease
+                        print("C30 active exceptional lease in durable snapshot",snap["Index"],flush=True)
                     admin(target,"stop")
                     assert workers[target-1].wait(timeout=45)==0
                     assert ordinary(1,2001,[1,3]), "healthy pair ACK не получен"
                     print("C22 healthy pair COMMIT",flush=True)
-                    workers[target-1]=start_member(target)
+                    if not args.closure_wait_timeout:
+                        workers[target-1]=start_member(target)
                     return ""
                 init_module.command=service_command
                 started=time.monotonic()
                 try:
-                    result,code=managed_recovery.manage(SimpleNamespace(config=configs[target-1],recovery_action="repair"))
-                    assert code==0 and result["state"]=="RESTART_REQUESTED",result
+                    if args.closure_interrupt:
+                        # Первый запрос завершился до systemctl: повтор читает exact lease.
+                        interrupted=admin(target,"recovery-repair",target)
+                        assert interrupted["State"]=="POSTGRES_STOPPED" and interrupted["Lease"]["RestartClose"]
+                        print("C31/C32 interrupted repair before service restart",interrupted["Lease"]["ID"],flush=True)
+                    result,code=managed_recovery.manage(SimpleNamespace(config=configs[target-1],recovery_action="repair",wait=args.closure_interrupt,timeout=1 if args.closure_wait_timeout else 120))
+                    if args.closure_wait_timeout:
+                        assert code==5 and result["state"]=="WAIT_TIMEOUT" and result["operation_id"]==interrupted["Lease"]["ID"],result
+                        assert workers[target-1].poll() is not None
+                        print("C32 wait timeout preserves reservation",json.dumps(result),flush=True)
+                        workers[target-1]=start_member(target)
+                        wait_all()
+                        result,code=managed_recovery.manage(SimpleNamespace(config=configs[target-1],recovery_action="repair",wait=True,timeout=120))
+                    assert code==0 and result["state"]==("COMPLETED" if args.closure_interrupt else "RESTART_REQUESTED"),result
+                    if args.closure_interrupt:
+                        print("C33 authoritative repair wait completed",json.dumps(result),flush=True)
                 finally:
                     init_module.command=real
                 wait_all()
@@ -641,13 +736,16 @@ def main():
                 print("C38 recovered origin ACKs",sum(origin_acks),flush=True)
                 for key in range(3000,3000+max(0,args.closure_commits-len(expected))):
                     ordinary(1+(key%3),key)
-                deadline=time.monotonic()+120
-                while time.monotonic()<deadline:
-                    archive=admin(1,"retention-status")
-                    if archive["ArchiveThrough"]>initial_archive: break
-                    time.sleep(.5)
-                else: raise RuntimeError("automatic retention after restart-close не достигнут")
-                print("C37 archive",archive["ArchiveThrough"],flush=True)
+                if args.closure_commits>=64:
+                    deadline=time.monotonic()+120
+                    while time.monotonic()<deadline:
+                        archive=admin(1,"retention-status")
+                        if archive["ArchiveThrough"]>initial_archive: break
+                        time.sleep(.5)
+                    else: raise RuntimeError("automatic retention after restart-close не достигнут")
+                    print("C37 archive",archive["ArchiveThrough"],flush=True)
+                else:
+                    print("C37 NOT_RUN: focused fault schedule without retention workload",flush=True)
                 verify_effects("C38/C39 restart-close recovery PASS")
                 for i in active_members:
                     admin(i,"stop")
@@ -659,15 +757,91 @@ def main():
                     historical=json.loads(sql(i,f"SELECT mmdb_client.transaction_status('{historical_key}');"))
                     assert historical["decision"]=="COMMIT" and historical["completion"]=="RELEASED",historical
                 print("C40 historical lookup PASS",flush=True)
+            if args.ordinary_commits:
+                initial_archive=admin(1,"retention-status")["ArchiveThrough"]
+                print("integrated phase",json.dumps(dict(phase="steady",event="start",monotonic=time.monotonic())),flush=True)
+                # Реальный конкурентный INSERT одного PK с двух voters.
+                contested=99997
+                def compete(i):
+                    token=str(uuid.uuid4());started=time.monotonic()
+                    result=sp.run(sql_argv(i)+["-v","VERBOSITY=verbose"],input=f"BEGIN;\nINSERT INTO accounts(id,shard,amount,token) VALUES({contested},1,{i},'{token}');\nCOMMIT;\n",text=True,capture_output=True,timeout=60)
+                    return dict(member=i,token=token,ack=result.returncode==0 and result.stdout.strip().endswith("COMMIT"),stderr=result.stderr,seconds=time.monotonic()-started,completed_monotonic=time.monotonic())
+                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                    attempts=list(pool.map(compete,(1,2)))
+                assert sum(a["ack"] for a in attempts)<=1,attempts
+                wait_all()
+                values=[sql(i,f"SELECT amount,token FROM accounts WHERE id={contested}",True) for i in active_members]
+                assert len(set(values))==1 and values[0],values
+                winner=[a for a in attempts if values[0]==f'{a["member"]}|{a["token"]}']
+                assert len(winner)==1 and (winner[0]["ack"] or "40003:" in winner[0]["stderr"]),attempts
+                assert all(not a["ack"] for a in attempts if a!=winner[0]),attempts
+                a=winner[0];expected[contested]=(a["member"],a["token"],a["member"])
+                (confirmed if a["ack"] else unknown).add(contested)
+                print("F09 conflicting attempts",json.dumps(attempts),flush=True)
+                def storage_sample():
+                    result=[]
+                    for i in active_members:
+                        directory=Path(internal[i-1]["state_dir"])/str(i)
+                        def size(path):
+                            total=0
+                            for rootdir,_,files in os.walk(path):
+                                for filename in files:
+                                    try:total+=(Path(rootdir)/filename).stat().st_size
+                                    except FileNotFoundError:pass
+                            return total
+                        def index_size(path):
+                            try:return path.stat().st_size
+                            except FileNotFoundError:return 0
+                        archive=directory/"outcome-archive"
+                        result.append(dict(member=i,wal_bytes=size(directory/"raft"),archive_bytes=size(archive),postgres_bytes=size(directory/"data"),derived_index_bytes=sum(index_size(f) for f in archive.glob("*.index-v1"))))
+                    sampled = dict(agreed=len(expected),members=result,free_bytes=shutil.disk_usage(root).free)
+                    try:
+                        retention=admin(1,"retention-status")
+                        sampled.update(epoch=retention["Epoch"],release=retention["Released"],sequence=retention["GlobalSequence"],archive_through=retention["ArchiveThrough"],active_registrations=retention["ActiveRegistrations"])
+                        sampled["execution_allocations"] = sum(len(admin(i,"recovery-status",i).get("Allocations") or []) for i in active_members)
+                    except sp.SubprocessError as err:
+                        sampled["observation_error"]=str(err)
+                    print("integrated resource sample",json.dumps(sampled),flush=True)
+                storage_sample()
+                # Несколько независимых клиентов, каждый ключ используется
+                # единственный раз. Отказы учитываются отдельно; число попыток ограничено.
+                next_key=10000
+                limit=next_key+2*args.ordinary_commits
+                next_sample=len(expected)+64
+                with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+                    while len(expected)<args.ordinary_commits and next_key<limit:
+                        count=min(3,args.ordinary_commits-len(expected))
+                        keys=list(range(next_key,next_key+count));next_key+=count
+                        futures=[pool.submit(ordinary,1+(key%3),key) for key in keys]
+                        for future in futures:future.result()
+                        if len(expected)>=next_sample:
+                            storage_sample();next_sample=len(expected)+64
+                storage_sample()
+                verify_effects("Integrated ordinary workload exact reconciliation")
+                assert len(expected)>=args.ordinary_commits,(len(expected),args.ordinary_commits)
+                print("integrated phase",json.dumps(dict(phase="steady",event="end",monotonic=time.monotonic(),agreed=len(expected))),flush=True)
+                print("integrated phase",json.dumps(dict(phase="runtime-fault",event="start",monotonic=time.monotonic())),flush=True)
+                # Аварийный runtime loss при сохранённом PGDATA; supervisor
+                # fixture не использует systemd/cgroups.
+                child=sp.check_output(["ps","-o","pid=","--ppid",str(workers[1].pid)],text=True).split()
+                assert len(child)==1,child
+                os.kill(int(child[0]),9)
+                workers[1].wait(timeout=45)
+                workers[1]=start_member(2);wait_all();ordinary(2,99996)
+                print("F18/F19 abrupt runtime restart with retained PGDATA PASS",flush=True)
+                print("integrated phase",json.dumps(dict(phase="runtime-fault",event="end",monotonic=time.monotonic(),agreed=len(expected))),flush=True)
+                print("ordinary workload archive",admin(1,"retention-status")["ArchiveThrough"],"baseline",initial_archive,flush=True)
             if args.upgrade_prefix:
                 # Только process-level fixture: service mask и native systemd
                 # проверяются отдельно. Команды Raft, PGDATA, подпись, WAL,
                 # installation record и config publication настоящие.
                 target_prefix = args.upgrade_prefix.resolve()
-                sys.path.insert(0, str(target_prefix / "libexec"))
+                manager_prefix = args.upgrade_manager_prefix.resolve() if args.upgrade_manager_prefix else target_prefix
+                assert manager_prefix in (prefix, target_prefix)
+                sys.path.insert(0, str(manager_prefix / "libexec"))
                 from initialize import Agent, digest, save
                 import offline_upgrade as upgrade
-                from versions import compare, inventory, installation_status
+                from versions import compare, inventory, installation_status, inspect, COMPATIBILITY
                 original_prefix = prefix
 
                 def change_version(target, label, key_base):
@@ -683,7 +857,30 @@ def main():
                         protected[i] = (original, hashlib.sha256((a.ctrl / "launch.json").read_bytes()).digest(),
                             {key: hashlib.sha256(Path(original["node"][key]).read_bytes()).digest()
                              for key in ("ca", "certificate", "key")})
-                    artifacts = compare(prefix, target)
+                    if args.qualify_upgrade_pair:
+                        # Только отдельная qualification fixture: production guard
+                        # по-прежнему должен отвергать не принятую пару.
+                        try:
+                            compare(prefix, target)
+                        except RuntimeError as err:
+                            assert "UNQUALIFIED_RUNTIME_PAIR" in str(err), err
+                        else:
+                            raise AssertionError("неожиданное разрешение непроверенной пары")
+                        p, n = inspect(prefix), inspect(target)
+                        pins = {"0.1.0-0.8.p13.el10": "7160a56ac75dace92342ef7df6a5abd9a87553871f56d4bf3025cdb572e4ed1b",
+                                "0.1.0-0.9.p13.el10": "845cae0b7c9d43d7700a2f0040fe529bb4b1b1c9cff168cb3a7073d50da312ac"}
+                        if args.qualify_candidate_controller:
+                            pins.pop("0.1.0-0.8.p13.el10")
+                            assert len(args.qualify_candidate_controller)==64
+                            pins["0.1.0-0.10.p13.el10"]=args.qualify_candidate_controller
+                        assert {prefix.name,target.name} == set(pins)
+                        assert p["controller_sha256"] == pins[prefix.name] and n["controller_sha256"] == pins[target.name]
+                        assert all(p[k] == n[k] for k in COMPATIBILITY)
+                        artifacts = dict(source_controller_sha256=p["controller_sha256"], target_controller_sha256=n["controller_sha256"],
+                                         server_sha256=p["server_sha256"], extension_sha256=p["extension_sha256"])
+                        print("qualification only: pinned artifacts and production guard refusal verified", flush=True)
+                    else:
+                        artifacts = compare(prefix, target)
                     active_link = root / (label + "-active")
                     active_link.symlink_to(prefix)
                     listed = inventory(prefix.parent, active_link)
@@ -713,6 +910,22 @@ def main():
                             assert active.wait(timeout=20) == 0, active.stderr.read()
                     print("U11 active SQL refused PASS", flush=True)
                     wait_all()
+                    if args.upgrade_extended and label=="U18-upgrade":
+                        # Изолированные process faults, без изменения membership.
+                        first=Agent(configs[0]);cfg=json.loads(first.config.read_text())
+                        for absent,control in (((3,),"U14"),((2,3),"U15")):
+                            for i in absent:
+                                admin(i,"stop");assert workers[i-1].wait(timeout=45)==0
+                            try:
+                                upgrade.preflight(first,cfg,prefix,target,artifacts)
+                            except RuntimeError as err:
+                                assert any(reason in str(err) for reason in ("INSUFFICIENT_QUORUM","ALL_VOTERS_READY_REQUIRED","insufficient_healthy_participants","SURVIVOR_NOT_READY","CLUSTER_NOT_READY","quorum_unavailable","нет лидера","temporary_unavailability")),err
+                                print(control,"upgrade preflight refusal",str(err),flush=True)
+                            else:raise AssertionError(control+" incompatible preflight accepted")
+                            assert not (first.ctrl/"offline-upgrade.json").exists()
+                            for i in absent:workers[i-1]=start_member(i)
+                            wait_all()
+                        print("U14/U15 actual unavailable voter/quorum refusal PASS",flush=True)
                     checked = []
                     for i in active_members:
                         a = Agent(configs[i-1])
@@ -862,7 +1075,7 @@ def main():
                         print("U19/U22 exact installation publication retry PASS", flush=True)
                         installed_bundle = root / (label + "-installed.json")
                         save(installed_bundle, installed)
-                        if args.upgrade_extended and target.name.endswith("0.8.p13.el10"):
+                        if args.upgrade_extended and not target.name.endswith("0.7.p13.el10"):
                             result = sp.run(["runuser", "-u", user, "--", target / "bin/mmdbctl", "operate", configs[0]],
                                             text=True, capture_output=True, timeout=15)
                             assert result.returncode == 78 and "offline upgrade" in result.stderr, result.stderr
@@ -899,7 +1112,7 @@ def main():
                         assert historical["decision"] == "COMMIT" and historical["completion"] == "RELEASED"
                     print(label, "PASS process-level offline transition; systemd NOT_RUN", flush=True)
 
-                change_version(target_prefix, "U18-upgrade", 200)
+                change_version(target_prefix, "U18-upgrade", 80000)
                 if args.upgrade_extended:
                     for i in active_members:
                         admin(i, "stop")
@@ -909,7 +1122,7 @@ def main():
                     wait_all()
                     verify_effects("U35 full restart after upgrade PASS")
                 if args.upgrade_rollback and not args.upgrade_extended:
-                    change_version(original_prefix, "U30-rollback-after-commit", 300)
+                    change_version(original_prefix, "U30-rollback-after-commit", 81000)
 
             if args.prestop:
                 def stop_cli(i, action, operation=None):
@@ -1053,6 +1266,7 @@ def main():
                     ordinary(target, 300+cycle)
                     assert stop_cli(target,"execute-stop",operation)[0] != 0
                     print(f"Planned stop cycle {cycle+1} target={target}: P25/P31/P32/P33 PASS",flush=True)
+                last_stop_id=operation
                 verify_effects("P39/P40 user data and canonical MWS PASS")
                 for i in active_members:
                     historical_key=hashlib.sha256(b"mmdb-infra-test:baseline:1").hexdigest()[:32]
@@ -1091,7 +1305,7 @@ def main():
             if args.recovery or args.retention:
                 verify_effects("Дополнительная exact reconciliation PASS")
             if args.upgrade_prefix and args.upgrade_extended and args.upgrade_rollback:
-                change_version(original_prefix, "U30-rollback-after-commit", 300)
+                change_version(original_prefix, "U30-rollback-after-commit", 81000)
             if args.replacement:
                 assert args.native and args.existing_certs
                 work = root / "4"
@@ -1151,6 +1365,9 @@ def main():
                                 if observed.get("Lease") and observed["Membership"]["Operation"]["Phase"]!="promote":
                                     stale=True
                                     print("M15/M18 authoritative interrupted lease:",json.dumps(observed),flush=True)
+                                    denied=sp.run([ctl,"prepare-stop","--config",configs[1],"--json"],capture_output=True,text=True,timeout=30)
+                                    assert denied.returncode!=0 and not json.loads(denied.stdout)["allowed"],denied
+                                    print("P09/P37 concurrent pre-stop during replacement refused",denied.stdout,flush=True)
                                     break
                             except sp.SubprocessError:
                                 pass
@@ -1196,6 +1413,10 @@ def main():
                 internal.append(json.loads(configs_runtime[3].read_text()))
                 wait_all()
                 print("M10 replacement authoritative:",json.dumps(admin(1,"replacement-status")),flush=True)
+                if args.prestop:
+                    denied=sp.run([ctl,"execute-stop","--config",configs[0],"--operation-id",last_stop_id,"--json"],capture_output=True,text=True,timeout=30)
+                    assert denied.returncode!=0 and not json.loads(denied.stdout)["allowed"],denied
+                    print("P30 stale stop operation after membership transition refused",denied.stdout,flush=True)
                 sp.run(cmd,check=True,timeout=60)
                 observed=json.loads(sp.check_output([ctl,"nodes","--config",configs[0],"--json"],text=True,timeout=30))
                 assert {m["id"] for m in observed["members"]}=={1,2,4}
@@ -1206,6 +1427,13 @@ def main():
                 ordinary(4,107)
                 ordinary(1,108)
                 ordinary(2,109)
+                if args.ordinary_commits:
+                    before_archive=admin(1,"retention-status")["ArchiveThrough"]
+                    for key in range(50000,50128):
+                        ordinary(active_members[key%3],key)
+                        if key%8==7 and admin(1,"retention-status")["ArchiveThrough"]>before_archive:break
+                    else:raise RuntimeError("F28 automatic retention after replacement not reached")
+                    print("F28 automatic retention after replacement PASS",admin(1,"retention-status")["ArchiveThrough"],flush=True)
                 verify_effects("M10/M20/M22/M25 exact reconciliation PASS")
                 for i in active_members:
                     admin(i,"stop")
@@ -1221,7 +1449,20 @@ def main():
                     historical=json.loads(sql(i,f"SELECT mmdb_client.transaction_status('{historical_key}');"))
                     assert historical["decision"]=="COMMIT" and historical["completion"]=="RELEASED",historical
                 print("M23 historical lookup after replacement PASS",flush=True)
-
+            if args.ordinary_commits:
+                verify_effects("F35 final user data and canonical MWS")
+                evidence=[]
+                for i in active_members:
+                    admin(i,"compact-state",i)
+                    state=Path(internal[i-1]["state_dir"])/str(i)
+                    image=reconcile.snapshot(lambda f:(state/f).read_bytes());tx=image["Transactions"]
+                    records,_=reconcile.ordered_records(image,old,lambda f:(state/f).read_bytes())
+                    assert not tx["Maintenance"] and not tx["Pins"] and not tx["Active"]
+                    assert not any(slot["Number"] and not slot["Closed"] for slots in tx.get("ExecutionPermissions",{}).values() for slot in slots)
+                    evidence.append({n:{k:row.get(k) for k in ("ID","Decision","DecisionIndex","FullTransactionID","Fingerprint","Grant","SplitFloor")} for n,row in records.items()})
+                    print("F35 authoritative member",i,"index",image["Index"],"release",tx["Floor"],"records",len(records),flush=True)
+                assert all(item==evidence[0] for item in evidence)
+                print("F35 all-voter authoritative reconciliation PASS",flush=True)
 
 
     finally:

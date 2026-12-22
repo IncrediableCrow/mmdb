@@ -1080,6 +1080,8 @@ def main():
     agent.add_argument("--lock", action="store_true")
     recovery = subs.add_parser("recovery")
     recovery.add_argument("recovery_action", choices=["status", "check", "repair"])
+    recovery.add_argument("--wait", action="store_true")
+    recovery.add_argument("--timeout", type=int, default=120)
     for action in STOP_ACTIONS:
         sub = subs.add_parser(action)
         sub.add_argument("--operation-id")

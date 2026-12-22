@@ -60,8 +60,8 @@ def main(args):
         assert probe.stat().st_mode & 0o777 != 0o755, 'fchmod работает: diagnostic path неприменим'
         os.chmod(probe,0o755)
         assert probe.stat().st_mode & 0o777 == 0o755
-    def verify_install(phase):
-        for n in names:
+    def verify_install(phase, selected=None):
+        for n in (selected or names):
             check=sp.run([str(a) for a in rpm+['-V','--nodeps',n]],text=True,capture_output=True)
             if check.returncode:
                 (work/f'{phase}-{n}-verify-original.log').write_text(check.stdout+check.stderr)
@@ -173,11 +173,31 @@ def main(args):
         if args.init_interrupt:controls.append('--interrupt')
         if args.init_recovery:controls.append('--recovery')
         if args.init_retention:controls.append('--retention')
+        if args.init_ordinary_commits:controls.extend(['--ordinary-commits',str(args.init_ordinary_commits)])
         if args.init_prestop:controls.append('--prestop')
         if args.init_prestop_recovery:controls.append('--prestop-recovery')
+        previous = None
+        if args.init_previous_runtime:
+            older = Path(args.init_previous_runtime).resolve(strict=True)
+            run(['rpm','-K','--nosignature',older])
+            previous = run(['rpm','-qp','--qf','%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}',older])
+            old_version = run(['rpm','-qp','--qf','%{VERSION}-%{RELEASE}',older])
+            assert previous.startswith('mmdb-runtime-p13-') and old_version != prefix.name
+            run(rpm+['-i','--nodeps','--noscripts','--oldpackage',older])
+            verify_install('side-by-side', [previous])
+            old_prefix=prefix.parent/old_version
+            assert old_prefix.is_dir() and prefix.is_dir()
+            controls.extend(['--upgrade-prefix',str(old_prefix),'--upgrade-manager-prefix',str(prefix),'--upgrade-extended','--upgrade-rollback'])
+            print('S28/U03 side-by-side installed actual RPMs',previous,versions[0],flush=True)
         sp.run([sys.executable,'-B',REPO/'packaging/bootstrap/test-initialization.py',
                 '--prefix',prefix,'--work',initialization_root,'--port',str(args.port_base+100),
                 '--initiator',str(args.init_initiator),*controls],check=True)
+        if previous:
+            data_before=digest_tree(initialization_root)
+            run(rpm+['-e','--nodeps','--noscripts',previous])
+            assert data_before==digest_tree(initialization_root) and not old_prefix.exists() and prefix.exists()
+            verify_install('inactive-erased')
+            print('U36 inactive previous RPM removed; current RPM and state preserved PASS',flush=True)
     data_root=root/'var/lib/mmdb-p13-test';data_root.mkdir(parents=True,mode=0o700)
     os.chown(data_root,account.pw_uid,account.pw_gid)
     config=root/'etc/mmdb-p13-test';config.mkdir(parents=True)
@@ -250,6 +270,8 @@ if __name__=='__main__':
     p.add_argument('--init-recovery',action='store_true')
     p.add_argument('--init-retention',action='store_true')
     p.add_argument('--init-prestop',action='store_true')
+    p.add_argument('--init-ordinary-commits',type=int,default=0)
+    p.add_argument('--init-previous-runtime',help='Реальный предыдущий runtime RPM для двустороннего offline перехода в том же кластере')
     p.add_argument('--init-prestop-recovery',action='store_true')
     started=time.monotonic()
     try:
