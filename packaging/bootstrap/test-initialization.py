@@ -552,6 +552,7 @@ def main():
                     return float(next(line.split()[-1] for line in scrape(i,"metrics").splitlines()
                                       if line.startswith(expression+" ")))
                 before = [counter(i,'mmdb_transaction_decisions_total{decision="commit"}') for i in (1,2,3)]
+                certification_before = [counter(i,'mmdb_certification_attempts_total{result="pass"}') for i in (1,2,3)]
                 ack_before = [counter(i,'mmdb_transaction_completion_total{result="written"}') for i in (1,2,3)]
             for i in (1,2,3):
                 ordinary(i, 100+i)
@@ -568,6 +569,7 @@ def main():
                     raise RuntimeError("metrics RELEASE или quorum не совпали с authoritative наблюдением")
                 for i in (1,2,3):
                     assert counter(i,'mmdb_transaction_decisions_total{decision="commit"}')-before[i-1] == 3
+                    assert counter(i,'mmdb_certification_attempts_total{result="pass"}')-certification_before[i-1] == 3
                     assert counter(i,'mmdb_transaction_completion_total{result="written"}')-ack_before[i-1] == int(100+i in confirmed)
                     assert "pgpass" not in scrape(i,"metrics") and "BEGIN PRIVATE KEY" not in scrape(i,"metrics")
                 (root/"observability.json").write_text(json.dumps({"release":target,"nodes":snapshots},indent=2))

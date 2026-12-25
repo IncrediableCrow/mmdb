@@ -225,7 +225,7 @@ func (m *machine) applyAtomicRetry(id Identity, e *pb.Entry, c Command) (*record
 				return nil, err
 			}
 		} else {
-			t.applyOperationalTransition(id, index, slot.Number, slot.Runtime, q, &result.result)
+			m.applyOperationalTransition(id, index, slot.Number, slot.Runtime, q, &result.result)
 		}
 		slot.Result = &result.result
 		t.atomicRetries[req.Owner.Member] = slot
@@ -285,7 +285,8 @@ func (m *machine) applyLegacyAdmissionRetry(id Identity, index uint64, q Transac
 	return nil
 }
 
-func (t *transactionState) applyOperationalTransition(id Identity, index, allocation, runtime uint64, q TransactionRequest, result *Result) {
+func (m *machine) applyOperationalTransition(id Identity, index, allocation, runtime uint64, q TransactionRequest, result *Result) {
+	t := m.transactions
 	if q.Operation == RegisterAndAdmit {
 		q.ID = operationalRequestID(id, q, allocation)
 	}
@@ -295,7 +296,7 @@ func (t *transactionState) applyOperationalTransition(id Identity, index, alloca
 	if q.ID != "" && q.Operation != RegisterAndAdmit && t.records[q.ID].AtomicAllocation == 0 {
 		code = "stale_retry"
 	} else {
-		out, code, changed = t.transitionResolved(id, index, q, false, false, nil, nil)
+		out, code, changed = t.transitionResolved(id, index, q, false, false, nil, m.metrics)
 	}
 	if code == "" && q.FreshnessVersion == 1 {
 		switch q.Operation {
