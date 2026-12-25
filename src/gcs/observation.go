@@ -74,3 +74,55 @@ func (l *loop) observe(status *Status) {
 	}
 	s.observation.Store(value)
 }
+
+func appliedReady(m *machine) bool {
+	v := m.transactions.readiness[m.identity.Member]
+	return v.Ready && v.Watermark == m.transactions.floor
+}
+
+// Состояние ограничено одним активным slot Variant A. После snapshot
+// отсчёт начинается только с новой наблюдаемой границы.
+type slotTiming struct {
+	grant, decision, second time.Time
+	first                   bool
+}
+
+func (t *slotTiming) observe(metrics *observability.Recorder, s *transactionState, oldGrant, oldFloor uint64) {
+	if s.variantB {
+		return
+	}
+	row := s.records[s.active]
+	if oldGrant != row.Grant.Index {
+		now := time.Now()
+		if !t.grant.IsZero() {
+			metrics.Observe("grant_to_slot_exit", now.Sub(t.grant))
+		}
+		if !t.second.IsZero() && s.floor > oldFloor {
+			metrics.Observe("second_receipt_to_release", now.Sub(t.second))
+		}
+		*t = slotTiming{}
+		if row.Grant.Index != 0 {
+			t.grant = now
+		}
+	}
+	if t.grant.IsZero() || row.Decision != Commit || !t.second.IsZero() {
+		return
+	}
+	if t.decision.IsZero() {
+		t.decision = time.Now()
+	}
+	count := 0
+	for _, proof := range row.Receipts {
+		if proof.ID != "" {
+			count++
+		}
+	}
+	if count > 0 && !t.first {
+		t.first = true
+		metrics.Observe("decision_to_first_receipt", time.Since(t.decision))
+	}
+	if count >= 2 {
+		t.second = time.Now()
+		metrics.Observe("decision_to_second_receipt", t.second.Sub(t.decision))
+	}
+}

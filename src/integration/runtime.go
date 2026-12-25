@@ -612,6 +612,7 @@ func Run(ctx context.Context, c Config) (result error) {
 		local := r.member(c.Node.Member)
 		if local != nil {
 			r.wg.Go(func() { r.monitor(local) })
+			r.wg.Go(func() { r.monitorBackend(local) })
 			r.wg.Go(func() { r.monitorStorage(local) })
 		}
 	}

@@ -1,0 +1,175 @@
+--- a/client_trial.h
++++ b/client_trial.h
+@@ -310,0 +311 @@
++	diag_next("completion_ipc");
+@@ -334,0 +336,2 @@
++	diag_emit("ack", "none", "00000");
++	diag.active = false;
+--- a/execution_trial.h
++++ b/execution_trial.h
+@@ -49,0 +50,2 @@
++		if (!diag.active) diag_begin();
++		diag_next("admission_ipc");
+@@ -59,0 +62,5 @@
++  diag.allocation = p122d_allocation;
++  diag.runtime = p122d_runtime;
++  diag.domain = p122d_domain;
++  diag.floor = p122d_origin.floor;
++  diag_next("permission");
+@@ -213,0 +221 @@
++	if (diag.active) diag.stage = !have_guard ? "guard_missing" : "guard_identity";
+@@ -217,0 +226 @@
++	if (diag.active) diag.stage = "snapshot_stale";
+@@ -263,0 +273,3 @@
++	if (diag.active) diag.stage = point ? "key_capture" : "relation_capture";
++	diag.xid = U64FromFullTransactionId(p122d_xid);
++	diag_next("read_authority");
+@@ -287,0 +300,5 @@
++	if (!verified && diag.active)
++		diag.stage = !have_guard ? "guard_lost" :
++			after.member != initial.member || after.epoch != initial.epoch ||
++			after.recovery != initial.recovery || strcmp(after.generation, initial.generation) ? "guard_changed" :
++			after.floor < cut ? "snapshot_ahead" : after.floor > cut ? "guard_ahead" : "read_rejected";
+@@ -289,2 +306,2 @@
+-  elog(LOG, "MMDB execution read key: allocation=" UINT64_FORMAT " floor=" UINT64_FORMAT " key=" INT64_FORMAT,
+-       p122d_allocation, floor, key);
++  elog(LOG, "MMDB execution read key: allocation=" UINT64_FORMAT " floor=" UINT64_FORMAT,
++       p122d_allocation, floor);
+@@ -327,0 +345 @@
++ diag_next("mws");
+@@ -335,0 +354 @@
++ diag_next("finalization");
+@@ -346,0 +366,3 @@
++ diag.grant = grant;
++ diag.predecessor = predecessor;
++ diag_next("metadata_lock_check");
+--- a/origin_commit.h
++++ b/origin_commit.h
+@@ -194,0 +195 @@
++	diag_next("decide_ipc");
+@@ -220,0 +222,2 @@
++	diag.position = sequence;
++	diag_next("marker");
+--- a/transaction_adapter.h
++++ b/transaction_adapter.h
+@@ -22,0 +23,98 @@
++/* Не отправляем SQL, ключи или строки. Очередь datagram не участвует в commit. */
++#include <time.h>
++static emit_log_hook_type diag_previous;
++static struct {
++	uint64 id, start, last, allocation, runtime, domain, floor, xid, grant, predecessor, position, lost;
++	const char *stage;
++	bool active;
++} diag;
++static uint64 diag_counter;
++
++static uint64
++diag_time(void)
++{
++	struct timespec t;
++	if (clock_gettime(CLOCK_MONOTONIC, &t))
++		return 0;
++	return (uint64) t.tv_sec * 1000000 + t.tv_nsec / 1000;
++}
++
++static void
++diag_emit(const char *event, const char *reason, const char *state)
++{
++	int saved = errno;
++	struct sockaddr_un addr = {.sun_family = AF_UNIX};
++	char buf[512];
++	uint64 now;
++	int len, fd;
++
++	if (!diag.active)
++		return;
++	now = diag_time();
++	snprintf(addr.sun_path, sizeof(addr.sun_path), "%s.d", adapter_socket);
++	len = snprintf(buf, sizeof(buf),
++		"1 %s %s %s %s %d " INT64_FORMAT " " INT64_FORMAT
++		" " UINT64_FORMAT " " UINT64_FORMAT " " UINT64_FORMAT " " UINT64_FORMAT
++		" " UINT64_FORMAT " " UINT64_FORMAT " " UINT64_FORMAT " " UINT64_FORMAT
++		" " UINT64_FORMAT " " UINT64_FORMAT " " UINT64_FORMAT " " UINT64_FORMAT,
++		event, diag.stage, reason, state, MyProcPid, PgStartTime, MyStartTimestamp,
++		diag.id, diag.allocation, diag.runtime, diag.domain, diag.floor, diag.xid,
++		diag.grant, diag.predecessor, diag.position, now - diag.start, now - diag.last, diag.lost);
++	fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
++	if (fd < 0 || len <= 0 || len >= sizeof(buf) ||
++		sendto(fd, buf, len, MSG_DONTWAIT | MSG_NOSIGNAL, (struct sockaddr *) &addr, sizeof(addr)) != len)
++		diag.lost++;
++	else
++		diag.lost = 0;
++	if (fd >= 0)
++		close(fd);
++	diag.last = now;
++	errno = saved;
++}
++
++static void
++diag_begin(void)
++{
++	int saved = errno;
++	char path[sizeof(((struct sockaddr_un *) 0)->sun_path)];
++	uint64 lost = diag.lost;
++
++	memset(&diag, 0, sizeof(diag));
++	diag.lost = lost;
++	if (adapter_socket && strlen(adapter_socket) + 2 < sizeof(path))
++	{
++		snprintf(path, sizeof(path), "%s.d", adapter_socket);
++		if (access(path, F_OK) == 0)
++		{
++			diag.active = true;
++			diag.id = ++diag_counter;
++			diag.start = diag.last = diag_time();
++			diag.stage = "frontend";
++			diag_emit("begin", "none", "00000");
++		}
++	}
++	errno = saved;
++}
++
++static void
++diag_next(const char *stage)
++{
++	if (diag.active)
++	{
++		diag_emit("step", "none", "00000");
++		diag.stage = stage;
++	}
++}
++
++static void
++diag_log(ErrorData *e)
++{
++	if (diag.active && e->elevel >= ERROR)
++	{
++		diag_emit("error", diag.stage, unpack_sql_state(e->sqlerrcode));
++		diag.active = false;
++	}
++	if (diag_previous)
++		diag_previous(e);
++}
++
+@@ -130,0 +229 @@
++   diag_next("post_commit");
+@@ -199,0 +299,2 @@
++		if (ms <= 0 && diag.active)
++			diag.stage = "ipc_timeout";
+@@ -499,0 +601,2 @@
++	if (managed && p122e_commit && message == PqMsg_Query && p122d_fd < 0)
++		diag_begin();
+@@ -616,0 +720 @@
++		diag_next("origin_wal_window");
+@@ -642,0 +747,2 @@
++	diag_previous = emit_log_hook;
++	emit_log_hook = diag_log;
+--- a/transparent_trial.h
++++ b/transparent_trial.h
+@@ -498,0 +499 @@
++		diag_next("exact_snapshot");
+@@ -504,0 +506 @@
++		diag_next("executor");
+@@ -584,0 +587,2 @@
++	if (p122e_commit && p122d_fd < 0)
++		diag_begin();

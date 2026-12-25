@@ -293,7 +293,7 @@ func (p *Probe) serveExecution(ctx context.Context, conn *net.UnixConn, reader *
 			if split && foundation.Classify(err) == "execution_unavailable" {
 				p.executionRefusal(conn, "reserve_readiness_changed", err)
 			} else if split && p.Logger != nil {
-				p.Logger.Info("execution_ipc_failure", "member", p.Origin.Member, "phase", "reserve", "error", err)
+				p.Logger.Info("execution_ipc_failure", "backend_pid", adapterBackendPID(conn), "member", p.Origin.Member, "phase", "reserve", "error", err)
 			}
 			return
 		}
@@ -317,7 +317,7 @@ func (p *Probe) serveExecution(ctx context.Context, conn *net.UnixConn, reader *
 			// Exact close безопасен и при потерянном ответе Execute.
 			p.rememberExecutionClosure(token)
 			if p.Logger != nil {
-				p.Logger.Info("execution_ipc_failure", "member", p.Origin.Member, "phase", "execute",
+				p.Logger.Info("execution_ipc_failure", "backend_pid", adapterBackendPID(conn), "member", p.Origin.Member, "phase", "execute",
 					"allocation", token.Allocation, "cleanup_queued", true, "error", err)
 			}
 		}
@@ -456,6 +456,13 @@ func (p *Probe) serveExecution(ctx context.Context, conn *net.UnixConn, reader *
 			done()
 			if leader == nil || err != nil || live.ID != captureID || live.SplitFloor.Execution != token ||
 				live.SplitFloor.FullTransactionID != value || live.MaterialFloor() != floor {
+				reason := string(foundation.Classify(err))
+				if leader == nil {
+					reason = "no_leader"
+				} else if errors.Is(err, context.DeadlineExceeded) {
+					reason = "timeout"
+				}
+				p.Metrics.Add(observability.FinalizationFailures, reason, 1)
 				if p.Logger != nil {
 					p.Logger.Info("split_floor_finalize_failed", "member", p.Origin.Member, "allocation", token.Allocation,
 						"elapsed_us", time.Since(started).Microseconds(), "reason", string(foundation.Classify(err)), "error", err)
@@ -726,7 +733,7 @@ func (p *Probe) executionRefusal(conn *net.UnixConn, reason string, err error) {
 		p.Metrics.Add(observability.AdmissionRefusals, metricReason, 1)
 	}
 	if p.Logger != nil {
-		p.Logger.Info("execution_admission_refused", "member", p.Origin.Member, "reason", reason, "error", err)
+		p.Logger.Info("execution_admission_refused", "backend_pid", adapterBackendPID(conn), "member", p.Origin.Member, "reason", reason, "error", err)
 	}
 	fmt.Fprintln(conn, "P9/1 EXEC_BUSY")
 }
@@ -744,7 +751,7 @@ func (p *Probe) awaitExecutionAdmission(ctx context.Context, conn *net.UnixConn,
 			p.Metrics.Observe("admission_wait", time.Since(started))
 			p.executionAdmissionWaits.Add(-1)
 			if p.Logger != nil {
-				p.Logger.Info("execution_admission_wait", "member", p.Origin.Member,
+				p.Logger.Info("execution_admission_wait", "backend_pid", adapterBackendPID(conn), "member", p.Origin.Member,
 					"first_reason", first, "last_reason", reason, "elapsed_us", time.Since(started).Microseconds(),
 					"release", observation.Floor, "ready_floor", observation.ReadyFloor, "active", observation.Active,
 					"revoked", observation.Revoked, "reserved", observation.Reserved, "finalizer", observation.Finalizer)

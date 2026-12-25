@@ -452,6 +452,7 @@ func (l *loop) send(message *pb.Message) {
 
 func applyWorker(ctx context.Context, m *machine, before func(context.Context), jobs <-chan applyJob, completed chan<- appliedBatch, logger *slog.Logger) {
 	metrics := observability.FromContext(ctx)
+	var timing slotTiming
 	for {
 		select {
 		case <-ctx.Done():
@@ -461,6 +462,7 @@ func applyWorker(ctx context.Context, m *machine, before func(context.Context), 
 			priorRetirement := m.transactions.retirement.Index
 			result := appliedBatch{message: job.message}
 			if job.snapshot != nil {
+				timing = slotTiming{}
 				m = job.snapshot
 				result.snapshot = &machine{applied: m.applied, records: cloneRecords(m.records)}
 				result.responses = job.responses
@@ -478,8 +480,9 @@ func applyWorker(ctx context.Context, m *machine, before func(context.Context), 
 				priorGrant := m.transactions.records[priorActive].Grant.Index
 				priorArchive := m.transactions.activeArchive.Manifest.Through
 				var priorSlots [executionDomains]executionSlot
-				var priorManaged bool
+				var priorManaged, priorReady bool
 				if metrics != nil {
+					priorReady = appliedReady(m)
 					priorSlots = m.transactions.executionPermissions[m.identity.Member]
 					priorManaged = m.transactions.maintenance != nil && m.transactions.maintenance.RestartClose
 				}
@@ -490,6 +493,14 @@ func applyWorker(ctx context.Context, m *machine, before func(context.Context), 
 					break
 				}
 				if metrics != nil {
+					if next := appliedReady(m); next != priorReady {
+						label := "behind"
+						if next {
+							label = "ready"
+						}
+						metrics.Add(observability.ReadinessTransitions, label, 1)
+					}
+					timing.observe(metrics, m.transactions, priorGrant, priorRelease)
 					if slots := m.transactions.executionPermissions[m.identity.Member]; slots != priorSlots {
 						for i, slot := range slots {
 							if slot.Number != 0 && slot.Revoked == entry.GetIndex() && priorSlots[i].Revoked != slot.Revoked {

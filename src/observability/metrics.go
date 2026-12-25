@@ -53,6 +53,14 @@ const (
 	AdmissionWaitReasons
 	GoHeapAllocationBytes
 	GoHeapAllocationObjects
+	BackendEvents
+	BackendErrors
+	BackendStageFailures
+	BackendLoss
+	BackendRefusals
+	FinalizationFailures
+	ReadinessTransitions
+	Barriers
 )
 
 func counter(name, help, label, values string) family {
@@ -60,12 +68,20 @@ func counter(name, help, label, values string) family {
 }
 
 var families = [...]family{
-	AdmissionAttempts: counter("admission_attempts_total", "Authenticated split-floor execution opens on this origin.", "", ""),
+	BackendEvents:        counter("backend_events_total", "Received backend boundaries. Begin counts frontend entries, ack is IPC evidence only.", "event", "begin step ack error"),
+	BackendErrors:        counter("backend_errors_total", "Managed errors observed at the PostgreSQL log hook.", "sqlstate", "57P03 55P03 40001 40003 08006 57P01 57014 55000 other"),
+	BackendStageFailures: counter("backend_stage_failures_total", "Managed backend errors by last observed stage.", "stage", BackendStages),
+	BackendRefusals:      counter("backend_refusals_total", "Observed 57P03 by backend check.", "stage", BackendStages),
+	BackendLoss:          counter("backend_event_losses_total", "Reported earlier send failures or invalid local events. Lower bound.", "cause", "send invalid"),
+	ReadinessTransitions: counter("applied_readiness_transitions_total", "Local member readiness at the applied RELEASE floor, including replay.", "to", "ready behind"),
+	Barriers:             counter("transaction_barriers_total", "Calls of the explicit transaction barrier on this service.", "", ""),
+	FinalizationFailures: counter("finalization_failures_total", "Failed origin FINALIZE requests by cause.", "reason", "no_leader insufficient_watermark insufficient_healthy_participants stale_retry stale_state stale_execution unknown_command_outcome admission_occupied ready_publication_occupied pending_predecessor_unproven pending_capacity pending_frontier_changed pending_origin_occupied timeout other"),
+	AdmissionAttempts:    counter("admission_attempts_total", "Authenticated split-floor execution opens on this origin.", "", ""),
 	AdmissionRefusals: counter("admission_refusals_total", "Explicit busy outcomes chosen on the split-floor execution path.", "reason",
 		"no_leader runtime_pending revoke_drain reserve_readiness_changed reserve_domains_changed runtime_changed retention_hard retention_soft maintenance_authority origin_changed delivery_pending readiness_pending readiness_below_release readiness_above_release execution_domains_full revoked_pending_closure waiter_occupied admission_observation timeout other"),
 	Unknown:                   counter("transaction_unknown_total", "Server-observed UNKNOWN and uncertain IPC delivery.", "stage", "reserve grant decision_authority decision_lookup decision_reply completion ipc_response other"),
 	Completion:                counter("transaction_completion_total", "Original ACK evidence and Unix IPC write outcomes on this origin.", "result", "evidence written write_failed"),
-	Stages:                    {"transaction_stage_duration_seconds", "Local intervals on observed execution and completion paths.", "stage", strings.Fields("admission admission_wait reserve grant execution decide decision_lookup ack_evidence ipc_response ordered_apply receipt release certification raft_submit wal_compaction retention raft_rpc transport_queue management_request recovery durable_authority observed_wal_flush"), true},
+	Stages:                    {"transaction_stage_duration_seconds", "Local intervals on observed execution and completion paths.", "stage", strings.Fields("admission admission_wait reserve grant execution decide decision_lookup ack_evidence ipc_response ordered_apply receipt release certification raft_submit wal_compaction retention raft_rpc transport_queue management_request recovery durable_authority observed_wal_flush grant_to_slot_exit decision_to_first_receipt decision_to_second_receipt second_receipt_to_release local_request forwarded_request " + BackendStages), true},
 	Proposals:                 counter("raft_proposals_total", "Successfully submitted Raft service commands including forwarded commands and barriers.", "route", "local forwarded"),
 	ProposalFailures:          counter("raft_proposal_failures_total", "Errors returned by local command submission.", "", ""),
 	LeaderChanges:             counter("raft_leader_changes_total", "Locally observed changes to announced leader, including loss.", "", ""),
@@ -251,6 +267,11 @@ func (r *Recorder) Diagnostic() Diagnostic {
 	result := Diagnostic{Version: 1, Sources: sources, Values: make(map[string]float64, len(values))}
 	for key, value := range values {
 		result.Values[key] = value.value
+	}
+	for _, metric := range []Metric{BackendEvents, BackendErrors, BackendRefusals, BackendLoss, FinalizationFailures} {
+		for i, label := range families[metric].values {
+			result.Values["mmdb_"+families[metric].name+"."+label] = float64(r.data[metric][i].count.Load())
+		}
 	}
 	return result
 }

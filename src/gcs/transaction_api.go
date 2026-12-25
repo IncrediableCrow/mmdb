@@ -11,6 +11,7 @@ import (
 
 	"mmdb/protocol"
 	"mmdb/src/foundation"
+	"mmdb/src/observability"
 )
 
 // ReadinessGuard удерживает локальное право от валидации до старта
@@ -91,6 +92,21 @@ func (s *Service) Transact(ctx context.Context, id CommandID, q TransactionReque
 }
 
 func (s *Service) awaitTransaction(ctx context.Context, cmd Command) (Result, error) {
+	if s.metrics != nil {
+		stage := ""
+		switch s.Status().Role {
+		case "StateFollower":
+			if s.config.ForwardTransactions {
+				stage = "forwarded_request"
+			}
+		case "StateLeader":
+			stage = "local_request"
+		}
+		if stage != "" {
+			start := time.Now()
+			defer func() { s.metrics.Observe(stage, time.Since(start)) }()
+		}
+	}
 	if _, bounded := ctx.Deadline(); !bounded && s.config.TransactionTimeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, s.config.TransactionTimeout)
@@ -350,6 +366,7 @@ type RecoveryDecision struct {
 }
 
 func (s *Service) transactionBarrier(ctx context.Context) error {
+	s.metrics.Add(observability.Barriers, "", 1)
 	var nonce [16]byte
 	_, _ = rand.Read(nonce[:])
 	id := CommandID("lookup-" + hex.EncodeToString(nonce[:]))
