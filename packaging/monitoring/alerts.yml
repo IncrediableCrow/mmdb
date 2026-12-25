@@ -81,3 +81,8 @@ groups:
         for: 1m
         annotations:
           summary: Диагностика backend неполна. Проверьте очередь локального IPC и нагрузку сборщика
+      - alert: AdmissionQueuePressure
+        expr: sum by (instance) (rate(mmdb_admission_queue_events_total{event=~"overflow|timeout"}[5m])) > 0
+        for: 2m
+        annotations:
+          summary: Очередь допуска переполняется или исчерпан бюджет ожидания. Проверьте READY, домены и задержку FINALIZE

@@ -1,6 +1,6 @@
 Name: mmdb-runtime-p13
 Version: 0.1.0
-Release: 0.13.p13%{?dist}
+Release: 0.14.p13%{?dist}
 Summary: MMDB PostgreSQL 18.4 ABI 5 packaging candidate
 License: PostgreSQL AND MIT AND Apache-2.0 AND BSD-3-Clause
 Source0: mmdb-p13-%{version}.tar.gz

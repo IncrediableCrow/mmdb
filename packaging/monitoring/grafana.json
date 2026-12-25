@@ -614,6 +614,94 @@
           "legendFormat": "{{instance}} {{reason}}"
         }
       ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Глубина и предел FIFO",
+      "id": 17,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 74,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "{__name__=~\"mmdb_admission_queue_(depth|capacity)\"}",
+          "legendFormat": "{{instance}} {{__name__}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Допуск, события в секунду",
+      "id": 18,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 74,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(mmdb_admission_queue_events_total[5m])",
+          "legendFormat": "{{instance}} {{event}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Домены, результаты reserve",
+      "id": 19,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 82,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate({__name__=~\"mmdb_reserve_domain_[12]_total\"}[5m])",
+          "legendFormat": "{{instance}} {{result}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Ожидание и владение доменом p95, с",
+      "id": 20,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 82,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, rate(mmdb_transaction_stage_duration_seconds_bucket{stage=~\"queue_wait|domain_wait|domain_hold|release_to_closure|domain_reuse|reserve_pending\"}[5m]))",
+          "legendFormat": "{{instance}} {{stage}}"
+        }
+      ]
     }
   ]
 }
