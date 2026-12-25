@@ -452,7 +452,9 @@ func (s *Service) ExecutionAdmission(ctx context.Context, owner Origin, runtime 
 			out.Reason = "runtime_changed"
 		case t.executionMaintenance() || t.draining(owner.Member):
 			out.Reason = "maintenance_authority"
-		case t.deliveryBlocks(owner.Member) || !ready.Ready:
+		case t.deliveryBlocks(owner.Member):
+			out.Reason = "delivery_pending"
+		case !ready.Ready:
 			out.Reason = "readiness_pending"
 		case ready.Watermark < t.floor:
 			out.Reason = "readiness_below_release"

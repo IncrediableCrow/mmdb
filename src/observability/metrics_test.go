@@ -20,6 +20,9 @@ func TestSamplesAndFixedCardinality(t *testing.T) {
 	for i := 0; i < 1000; i++ {
 		r.Add(AdmissionRefusals, fmt.Sprintf("external-secret-%d", i), 1)
 	}
+	r.Add(AdmissionRefusals, "maintenance_authority", 1)
+	r.Add(AdmissionRefusals, "origin_changed", 2)
+	r.Add(AdmissionRefusals, "delivery_pending", 3)
 	r.Observe("admission", time.Millisecond)
 	r.Observe("admission", 2*time.Millisecond)
 	sample := Sample{}
@@ -33,6 +36,9 @@ func TestSamplesAndFixedCardinality(t *testing.T) {
 	for _, l := range []string{
 		"mmdb_release_position 23",
 		"mmdb_admission_refusals_total{reason=\"other\"} 1000",
+		"mmdb_admission_refusals_total{reason=\"maintenance_authority\"} 1",
+		"mmdb_admission_refusals_total{reason=\"origin_changed\"} 2",
+		"mmdb_admission_refusals_total{reason=\"delivery_pending\"} 3",
 		"mmdb_transaction_stage_duration_seconds_bucket{stage=\"admission\",le=\"0.001\"} 1",
 		"mmdb_transaction_stage_duration_seconds_count{stage=\"admission\"} 2",
 	} {
@@ -132,14 +138,29 @@ func TestListenerDisconnectAndShutdown(t *testing.T) {
 		_ = conn.Close()
 	}
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+cfg.Address()+"/diagnostics", nil)
-	res, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer res.Body.Close()
-	var report Diagnostic
-	if err = json.NewDecoder(res.Body).Decode(&report); err != nil || report.Version != 1 || report.Authoritative || report.Values["mmdb_runtime_up"] != 1 {
-		t.Fatal(report, err)
+	// Отключившиеся клиенты могут временно занимать оба scrape slots.
+	// Проверяем освобождение slots, не требуя немедленного HTTP 200.
+	for {
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.StatusCode == http.StatusServiceUnavailable {
+			_ = res.Body.Close()
+			select {
+			case <-ctx.Done():
+				t.Fatal("scrape slots не освободились после отключения клиентов")
+			case <-time.After(10 * time.Millisecond):
+			}
+			continue
+		}
+		var report Diagnostic
+		err = json.NewDecoder(res.Body).Decode(&report)
+		_ = res.Body.Close()
+		if res.StatusCode != http.StatusOK || err != nil || report.Version != 1 || report.Authoritative || report.Values["mmdb_runtime_up"] != 1 {
+			t.Fatal(res.StatusCode, report, err)
+		}
+		break
 	}
 }
 
