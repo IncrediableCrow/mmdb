@@ -805,6 +805,17 @@ def main():
                     if args.closure_interrupt:
                         active_lease=admin(target,"maintenance",target)["Maintenance"]
                         assert active_lease["RestartClose"] and active_lease["Phase"]=="STOP_EXECUTING",active_lease
+                        if args.observability:
+                            end=time.monotonic()+10
+                            while time.monotonic()<end:
+                                value=scrape(1)
+                                if value.get("mmdb_managed_recovery_active")==1:
+                                    assert counter(1,"mmdb_managed_recovery_total")>=1
+                                    print("O20 exceptional recovery lease and counter visible",flush=True)
+                                    break
+                                time.sleep(.25)
+                            else:
+                                raise RuntimeError("exceptional recovery lease не появилась в метриках")
                         denied=sp.run([ctl,"prepare-stop","--config",configs[0],"--json"],capture_output=True,text=True,timeout=30)
                         assert denied.returncode!=0 and not json.loads(denied.stdout)["allowed"],denied
                         print("C24 actual concurrent pre-stop refused",denied.stdout,flush=True)
@@ -1464,6 +1475,8 @@ def main():
                 config = work/"mmdb.conf"
                 value = json.loads(configs[0].read_text())
                 value.update(state_root=str(work/"state"),runtime_root=str(runtime/"4"),pki_root=str(pki),legacy_config=str(work/"legacy.json"),advertised_address="127.0.0.14")
+                if args.observability:
+                    value["metrics"]["listen_address"] = "127.0.0.14"
                 config.write_text(json.dumps(value))
                 config.chmod(0o644)
                 configs.append(config)
