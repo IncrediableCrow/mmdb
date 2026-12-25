@@ -1,4 +1,5 @@
 """Оркестрация согласованной замены участника через native TLS."""
+import base64
 import hashlib
 import http.client
 import ipaddress
@@ -10,7 +11,7 @@ import secrets
 import socket
 import ssl
 import time
-from initialize import Agent, CTL, PREFIX, command, digest, local_addresses, read, require, resolve, save
+from initialize import Agent, CTL, PREFIX, command, digest, local_addresses, read, require, resolve, save, openssl
 
 
 def tls_context(ca, cert, key):
@@ -27,13 +28,33 @@ def identity(cert):
     return cluster, int(member)
 
 
+def public_key_binding(certificate):
+    public_key = openssl("x509", "-pubkey", "-noout", body=certificate)
+    der = base64.b64decode("".join(public_key.splitlines()[1:-1]), validate=True)
+    return hashlib.sha256(der).hexdigest()
+
+
+def exact_san(tls_certificate, expected):
+    kind = "IP Address" if re.fullmatch(r"[0-9.]+", expected) else "DNS"
+    return any(k == kind and value.lower() == expected.lower() for k, value in tls_certificate.get("subjectAltName", ()))
+
+
+def infrastructure_peer(tls_certificate, address, policy):
+    names = tls_certificate.get("subjectAltName", ())
+    matches = [ip for ip, name in policy.items() if exact_san(tls_certificate, name)]
+    require(not any(k == "URI" for k, _ in names) and
+            (matches == [address] if address in policy else not matches and exact_san(tls_certificate, address)),
+            "MEMBERSHIP_IDENTITY_MISMATCH: peer SAN")
+
+
 def candidate(agent, request):
     address = request["address"]
     port = agent.d["postgres_port"] + 3
     require(port <= 65535 and port not in (agent.d["peer_port"], agent.d.get("management_port", 57432)), "learner SQL port занят")
     require(address in local_addresses(agent.d), "адрес не принадлежит candidate")
-    cert = agent.certificate(False, address)
-    require(cert["member"] > 3, "candidate требует новую identity")
+    cert = agent.certificate(False, address, candidate=True)
+    infrastructure = cert["member"] is None
+    require(infrastructure or cert["member"] > 3, "candidate требует новую identity")
     provenance = read(PREFIX / "build-provenance.json")
     stamp = read(PREFIX / "postgres-build.json")
     require(stamp["patch"]["hook_abi"] == 5 and stamp["postgres"]["version"] == "18.4", "несовместимый ABI")
@@ -70,9 +91,17 @@ def candidate(agent, request):
             and plan["nodes"] == sorted(plan["nodes"], key=ipaddress.IPv4Address)
             and re.fullmatch(r"[0-9a-f]{32}", plan["principal"]) and re.fullmatch(r"[A-Z2-7]{32}", plan["password"]), "неверный deployment plan")
     ca, crt, key = agent.pki(False)
-    fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(crt.read_text())).hexdigest()
-    require(cert == dict(cluster=plan["cluster"], member=enrollment["Member"], ca=plan["ca"])
-            and enrollment["Cluster"] == plan["cluster"] and enrollment["Certificate"] == fingerprint
+    policy = plan.get("bootstrap_peers", {})
+    if infrastructure:
+        require(policy and policy == agent.d.get("bootstrap_peers") and cert["ca"] == plan["ca"],
+                "PEER_NOT_AUTHORIZED: candidate policy")
+        fingerprint = public_key_binding(crt.read_text())
+    else:
+        require(not policy and cert == dict(cluster=plan["cluster"], member=enrollment["Member"], ca=plan["ca"]),
+                "MEMBERSHIP_IDENTITY_MISMATCH")
+        leaf = crt.read_text().split("-----END CERTIFICATE-----", 1)[0] + "-----END CERTIFICATE-----"
+        fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(leaf)).hexdigest()
+    require(enrollment["Cluster"] == plan["cluster"] and enrollment["Certificate"] == fingerprint
             and enrollment["Endpoint"] == f'{address}:{agent.d["peer_port"]}', "несовместимая enrollment identity")
     record = dict(binding=digest(plan), enrollment=enrollment)
     require(old is None or old == record, "конфликт deployment")
@@ -91,9 +120,16 @@ def candidate(agent, request):
         host, port = endpoint.rsplit(":", 1)
         conn = http.client.HTTPSConnection(host, int(port), context=ctx, timeout=15)
         try:
-            conn.connect()
-            require(identity(conn.sock.getpeercert()) == (plan["cluster"], member), "неверная witness identity")
-            require(not binding.get("Certificate") or hashlib.sha256(conn.sock.getpeercert(binary_form=True)).hexdigest() == binding["Certificate"], "неверный witness certificate")
+            if infrastructure:
+                conn.sock = ctx.wrap_socket(socket.create_connection((host, int(port)), timeout=15),
+                                            server_hostname=policy.get(host, host))
+                infrastructure_peer(conn.sock.getpeercert(), host, policy)
+                require(not binding.get("Certificate") or public_key_binding(ssl.DER_cert_to_PEM_cert(conn.sock.getpeercert(binary_form=True))) == binding["Certificate"],
+                        "MEMBERSHIP_IDENTITY_MISMATCH: witness")
+            else:
+                conn.connect()
+                require(identity(conn.sock.getpeercert()) == (plan["cluster"], member), "неверная witness identity")
+                require(not binding.get("Certificate") or hashlib.sha256(conn.sock.getpeercert(binary_form=True)).hexdigest() == binding["Certificate"], "неверный witness certificate")
             conn.request("POST", "/v1/learner-enrollment", json.dumps(challenge), {"Content-Type": "application/json", "X-MMDB-Protocol": "1", "X-MMDB-Development": "true"})
             response = conn.getresponse()
             raw = response.read(4096)
@@ -133,15 +169,21 @@ def replacement_state(agent):
             time.sleep(.25)
 
 
-def remote(agent, address, request):
+def remote(agent, address, request, hostname=None):
     cfg = read(agent.config)
     node = cfg["node"]
     ctx = tls_context(node["ca"], node["certificate"], node["key"])
     with socket.create_connection((address, agent.d.get("management_port", 57432)), timeout=10) as raw:
-        with ctx.wrap_socket(raw, server_hostname=address) as conn:
-            cluster, member = identity(conn.getpeercert())
-            require(cluster == cfg["cluster_id"], "неверный cluster identity")
-            cert = hashlib.sha256(conn.getpeercert(binary_form=True)).hexdigest()
+        with ctx.wrap_socket(raw, server_hostname=hostname or address) as conn:
+            policy = node.get("bootstrap_peers", {})
+            if policy:
+                infrastructure_peer(conn.getpeercert(), address, policy)
+                require(not hostname or exact_san(conn.getpeercert(), hostname), "CERTIFICATE_DNS_OR_IP_MISMATCH")
+                member, cert = None, public_key_binding(ssl.DER_cert_to_PEM_cert(conn.getpeercert(binary_form=True)))
+            else:
+                cluster, member = identity(conn.getpeercert())
+                require(cluster == cfg["cluster_id"], "неверный cluster identity")
+                cert = hashlib.sha256(conn.getpeercert(binary_form=True)).hexdigest()
             conn.settimeout(300)
             conn.sendall(json.dumps({"nodes": [], "request": request}).encode()+b"\n")
             with conn.makefile("rb") as stream:
@@ -168,13 +210,21 @@ def change(args):
     plan = read(agent.planfile)
     require(plan and read(agent.config) and ((agent.ctrl / "complete.json").exists() or (agent.ctrl / "deployment.json").exists()), "кластер не завершил инициализацию")
     state = replacement_state(agent)
-    member, fingerprint, info = remote(agent, new, dict(action="candidate-info", address=new))
+    infrastructure = bool(plan.get("bootstrap_peers"))
+    if infrastructure:
+        require(new in agent.d.get("replacement_addresses", []), "PEER_NOT_AUTHORIZED: replacement address")
+    hostname = args.hosts[1] if infrastructure else None
+    member, fingerprint, info = remote(agent, new, dict(action="candidate-info", address=new), hostname)
     require(info["member"] == member and info["source"] == read(PREFIX / "build-provenance.json")["source_archive_sha256"]
             and info["version"] == PREFIX.name and info["ports"] == [agent.d["peer_port"], agent.d["postgres_port"]], "несовместимый candidate")
     binding = dict(Endpoint=f'{new}:{agent.d["peer_port"]}', Certificate=fingerprint)
     op = "replace-" + digest([plan["cluster"], old, new, fingerprint])[:32]
     membership = state["Membership"]
     lease = state.get("Lease")
+    if infrastructure and lease:
+        member = lease["NewMember"]
+    elif infrastructure and membership["Operation"].get("ID") == op:
+        member = membership["Operation"]["NewMember"]
     if not lease and membership["Operation"].get("ID") == op and membership["Operation"]["Phase"] == "promote":
         require(member in membership["Voters"], "replacement не подтверждён")
         require(ready_member(agent, member), "replacement завершён, ожидается applicable READY; повторите ту же команду")
@@ -188,12 +238,19 @@ def change(args):
         target = next((mid for mid, endpoint in endpoints.items() if endpoint.rsplit(":", 1)[0] == old), None)
         require(target and new not in [e.rsplit(":", 1)[0] for e in endpoints.values()], "неверный replacement target")
         high = membership.get("AllocationHighWater", 0)
-        require(member == max([high, 3, *membership["Voters"], *(membership.get("Retired") or [])])+1, "candidate certificate не соответствует следующему allocation")
+        require(infrastructure or member == max([high, 3, *membership["Voters"], *(membership.get("Retired") or [])])+1, "candidate certificate не соответствует следующему allocation")
         try:
             local_admin(agent, "replacement-allocate", target, op, binding["Endpoint"], fingerprint, high)
         except RuntimeError:
             state = replacement_state(agent)
             require(state.get("Lease") and state["Lease"]["ID"] == op, "не подтверждён результат allocation; повторите ту же команду")
+    if infrastructure and member is None:
+        assigned = replacement_state(agent)
+        if assigned.get("Lease") and assigned["Lease"]["ID"] == op:
+            member = assigned["Lease"]["NewMember"]
+        elif assigned["Membership"]["Operation"].get("ID") == op:
+            member = assigned["Membership"]["Operation"]["NewMember"]
+        require(member is not None, "не подтверждён результат allocation; повторите ту же команду")
     deadline = time.monotonic()+240
     launched = False
     while time.monotonic() < deadline:
@@ -215,7 +272,7 @@ def change(args):
                               Survivors=survivors, Endpoint=binding["Endpoint"], Certificate=fingerprint)
             if any(w.get("Endpoint") for w in witnesses):
                 enrollment["WitnessBindings"] = witnesses
-            _, _, launched = remote(agent, new, dict(action="enroll", address=new, plan=plan, enrollment=enrollment))
+            _, _, launched = remote(agent, new, dict(action="enroll", address=new, plan=plan, enrollment=enrollment), hostname)
             require(launched is True, "candidate не подтвердил запуск")
         time.sleep(1)
     raise RuntimeError(f"replacement {op} ещё выполняется; повторите ту же команду для сверки")

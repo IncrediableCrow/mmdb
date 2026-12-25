@@ -10,8 +10,9 @@ MMDB — экспериментальная распределённая multi-m
 
 ### Предварительно установленные сертификаты
 
-Предоставьте каждому участнику сертификаты выделенной CA кластера
-(см. требования PKI ниже). SSH client, SSH server и SSH host keys не требуются.
+Установите сертификаты корпоративной PKI и одинаковую политику `bootstrap_peers`
+на трёх участниках. Порядок подготовки файлов и пример политики приведены
+в разделе [Сертификаты](#сертификаты). SSH для этого режима не требуется.
 На каждом сервере при наличии настроенного репозитория RPM выполните:
 
 ```sh
@@ -22,7 +23,7 @@ systemctl enable --now mmdb
 Сервис нового узла ожидает инициализацию. На любом из трёх серверов:
 
 ```sh
-mmdbctl init node-1 node-2 node-3 --profile multimaster
+mmdbctl init db1.example.net db2.example.net db3.example.net --profile multimaster
 mmdbctl status
 ```
 
@@ -270,13 +271,114 @@ durable initialization plan, внутренний config и сгенериров
 Для нового кластера init включает существующий automatic S1 fallback
 при необходимости восстановления утраченной PGDATA.
 
-Для инфраструктурной PKI предоставьте читаемые сервисным пользователем
-`/etc/mmdb/pki/ca.crt`, `node.crt`, `node.key` с закрытыми правами на ключ.
-Все сертификаты должны принадлежать выделенной CA конкретного кластера (не общесистемной CA с неограниченной выдачей identities), содержать IP SAN для
-advertised IPv4, EKU clientAuth/serverAuth и URI `urn:mmdb:<cluster>:<member>`,
-где member 1–3 соответствует числовому порядку IPv4. При нескольких адресах
-узла можно задать `advertised_address` в mmdb.conf. `--dry-run` выполняет
-проверку доступности, совместимости и identity без создания кластера.
+### Сертификаты
+
+На каждом участнике разместите PEM-файлы:
+
+| Файл | Содержимое | Владелец и mode |
+| --- | --- | --- |
+| `/etc/mmdb/pki/ca.crt` | Доверенные root CA из инфраструктурного trust store | `root:mmdb-preview`, 0640 |
+| `/etc/mmdb/pki/node.crt` | Leaf, затем intermediate CA в порядке цепочки | `root:mmdb-preview`, 0640 |
+| `/etc/mmdb/pki/node.key` | Соответствующий закрытый ключ PEM без интерактивного пароля | `mmdb-preview:mmdb-preview`, 0600 |
+
+Каталог `/etc/mmdb/pki` может принадлежать `root:mmdb-preview` с mode 0750.
+Родительские каталоги должны допускать проход сервисного пользователя и
+оставаться недоступными ему для изменения. Не устанавливайте CA private key
+на узлы. Для leaf нужны валидная цепочка, EKU `serverAuth, clientAuth` и
+хотя бы одна точная identity участника. При init по FQDN нужен соответствующий
+DNS SAN, при init по IP — соответствующий IP SAN. Для replacement требуется
+IP SAN нового endpoint, при вызове по FQDN нужен также DNS SAN. Можно включать
+несколько DNS SAN и общий сервисный alias. Общий alias нельзя записывать
+как identity узла в политике. Используются точные SAN, wildcard и Subject CN
+полномочий не предоставляют.
+
+Политику доставьте независимо от входящих запросов init, например через
+Ansible из доверенного inventory. Добавьте поля в существующий JSON
+`/etc/mmdb/mmdb.conf` и сохраните остальные настройки. Каждая пара
+`bootstrap_peers` связывает advertised IPv4 с отдельным точным DNS SAN
+или с IP SAN. Вариант с IP использует сам IPv4 в качестве значения.
+`replacement_addresses` необязателен. Перед replacement добавьте новый
+адрес в доверенную конфигурацию инициатора и кандидата. Если среди surviving
+voters уже есть replacements, добавьте их адреса на кандидате.
+
+```json
+{
+  "bootstrap_peers": {
+    "192.0.2.11": "db1.example.net",
+    "192.0.2.12": "db2.example.net",
+    "192.0.2.13": "db3.example.net"
+  },
+  "replacement_addresses": ["192.0.2.14"]
+}
+```
+
+Разрешите выдачу этих точных DNS и IP только соответствующим серверам.
+Доверенный корпоративный CA удостоверяет SAN, политика определяет право
+на bootstrap. MMDB назначает cluster ID, member IDs и generation.
+После создания кластера bootstrap policy хранится в durable plan. Действующие
+кластеры с `urn:mmdb:<cluster>:<member>` сохраняют legacy policy. Переход
+существующей legacy установки на SAN policy в месте эксплуатации не
+поддерживается.
+
+Проверка сертификата на первом узле:
+
+```sh
+cd /etc/mmdb/pki
+openssl x509 -in node.crt -noout -subject -dates -ext subjectAltName,extendedKeyUsage
+openssl verify -CAfile ca.crt -untrusted node.crt -purpose sslserver -verify_hostname db1.example.net node.crt
+openssl verify -CAfile ca.crt -untrusted node.crt -purpose sslclient -verify_ip 192.0.2.11 node.crt
+openssl x509 -in node.crt -noout -pubkey | openssl dgst -sha256
+openssl pkey -in node.key -pubout | openssl dgst -sha256
+```
+
+Последние две команды должны вывести одинаковые SHA256 открытого ключа.
+Отсутствие intermediate в `node.crt` или неправильный anchor в `ca.crt`
+даёт отказ цепочки. При `BOOTSTRAP_POLICY_REQUIRED` проверьте наличие
+`bootstrap_peers`. При `PEER_NOT_AUTHORIZED` или
+`PEER_IDENTITY_AMBIGUOUS` сравните SAN с точной политикой и адресами
+кластера. При отказе hostname проверьте именно имя из команды init.
+
+В Vault с настроенным issuer и ролью, ограниченной именами узла, можно подписать
+CSR с локально созданным ключом. Настройте роль на обе EKU и разрешите конкретные
+IP и DNS. Выполняйте команды в закрытом каталоге с `umask 077`.
+
+```sh
+umask 077
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:secp384r1 -out node.key
+openssl req -new -key node.key -subj /CN=db1.example.net -out node.csr
+vault write -format=json pki_int/sign/mmdb-node csr=@node.csr \
+  common_name=db1.example.net alt_names=service.example.net ip_sans=192.0.2.11 > certificate.json
+jq -r '.data.certificate, .data.ca_chain[]' certificate.json > node.crt
+```
+
+Установите доверенный root отдельно в `ca.crt`. При доставке цепочки
+уберите root из `node.crt`, оставив leaf первым. [Vault PKI API](https://developer.hashicorp.com/vault/api-docs/secret/pki).
+
+Для собственного тестового CA OpenSSL может подписать тот же CSR:
+
+```sh
+cat > node.ext <<'EOF'
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature,keyEncipherment,keyAgreement
+extendedKeyUsage=serverAuth,clientAuth
+subjectAltName=DNS:db1.example.net,DNS:service.example.net,IP:192.0.2.11
+EOF
+openssl x509 -req -sha384 -in node.csr -CA intermediate.crt -CAkey intermediate.key \
+  -CAcreateserial -days 14 -extfile node.ext -out leaf.crt
+cat leaf.crt intermediate.crt > node.crt
+```
+
+При ротации leaf или ключа сохраняйте SAN согласованного узла и trust anchor.
+Проверьте новую пару, затем остановите один voter через согласованный pre-stop,
+замените файлы с указанными правами и запустите сервис. Дождитесь READY перед
+ротацией следующего voter. Для участника, принятого через replacement,
+можно перевыпустить leaf с прежним ключом. Для смены ключа такого
+участника выполните согласованный replacement на другом разрешённом
+endpoint. Смена agreed IP выполняется как replacement,
+а не редактированием durable plan или installation record. Обратная
+установка runtime 0.10 для кластера, созданного с SAN policy, не поддерживается.
+
+`--dry-run` выполняет проверку доступности, совместимости и identity без создания кластера.
 `--config` позволяет указать другое расположение defaults для лабораторного
 стенда. Для автоматизации используйте `--json`. `health` проверяет доступность
 локального служебного IPC без Raft barrier. `status` дополнительно проверяет
@@ -319,9 +421,10 @@ mmdbctl replace node-3 node-4 --json
 
 Текущий consensus contract поддерживает три voters и согласованную замену
 через временный learner. Независимые `add` и `remove` отклоняются.
-Новый узел должен ожидать init, иметь ту же версию и сертификат выделенной
-CA с IP SAN нового узла и URI свежего member ID (следующий allocator ID).
-Для первой замены это ID 4. PKI управляется инфраструктурой. Команду replace
+Новый узел должен ожидать init и иметь ту же версию. В инфраструктурном
+профиле требуется его точный IP SAN и предварительная авторизация через
+`replacement_addresses`. ID выделяет MMDB. Legacy профиль использует URI
+с allocator ID и выделенную CA. Команду replace
 выполняют с выжившего READY voter; повтор с теми же адресами сверяет
 согласованный lease и продолжает операцию. Новый участник самостоятельно
 подтверждает назначение у двух surviving voters, затем существующий механизм

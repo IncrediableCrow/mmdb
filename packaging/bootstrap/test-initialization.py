@@ -19,6 +19,37 @@ import subprocess as sp
 import time
 import tempfile
 
+def issue_infrastructure_fixture(root, nodes, suffix, rsa=False):
+    """Тестовая root/intermediate PKI без URI, с общим DNS alias."""
+    root.mkdir(mode=0o700)
+
+    def openssl(*argv):
+        sp.run(["openssl", *argv], cwd=root, check=True, stdout=sp.DEVNULL)
+
+    openssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:secp384r1",
+            "-sha384", "-noenc", "-days", "30", "-keyout", "ca.key", "-out", "ca.pem",
+            "-subj", "/CN=MMDB test root", "-addext", "basicConstraints=critical,CA:TRUE",
+            "-addext", "keyUsage=critical,keyCertSign,cRLSign")
+    openssl("req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:secp384r1",
+            "-noenc", "-keyout", "intermediate.key", "-out", "intermediate.csr",
+            "-subj", "/CN=MMDB test intermediate")
+    (root/"intermediate.cnf").write_text("basicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign,cRLSign\n")
+    openssl("x509", "-req", "-sha384", "-in", "intermediate.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
+            "-set_serial", "100", "-days", "30", "-extfile", "intermediate.cnf", "-out", "intermediate.pem")
+    for i, ip in enumerate([*nodes, "127.0.0.14", "127.0.0.99"], 1):
+        node = root/f"node-{i}"
+        node.mkdir()
+        dns = f"{ip}.{suffix}" if suffix else f"node-{i}.example.test"
+        ext = f"basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment,keyAgreement\nextendedKeyUsage=serverAuth,clientAuth\nsubjectAltName=DNS:{dns},DNS:service.example.test,DNS:alias-{i}.example.test,IP:{ip}\n"
+        (node/"extensions.cnf").write_text(ext)
+        key = ["rsa:3072"] if rsa else ["ec","-pkeyopt","ec_paramgen_curve:secp384r1"]
+        openssl("req","-new","-newkey",*key,"-noenc","-keyout",node/"node.key","-out",node/"node.csr","-subj",f"/CN={dns}")
+        openssl("x509","-req","-sha384","-in",node/"node.csr","-CA","intermediate.pem","-CAkey","intermediate.key",
+                "-set_serial",str(i),"-days","14","-extfile",node/"extensions.cnf","-out",node/"leaf.pem")
+        (node/"node.pem").write_bytes((node/"leaf.pem").read_bytes()+(root/"intermediate.pem").read_bytes())
+        shutil.copyfile(root/"ca.pem",node/"ca.pem")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prefix", type=Path, required=True)
@@ -52,7 +83,10 @@ def main():
     parser.add_argument("--closure-wait-timeout", action="store_true", help="Прерванное ожидание после service stop, затем штатный startup")
     parser.add_argument("--ordinary-commits", type=int, default=0, help="Серия без fault injection на одном кластере")
     parser.add_argument("--closure-prewarm", type=int, default=59)
+    parser.add_argument("--infrastructure-pki", choices=("p384", "rsa"))
     args = parser.parse_args()
+    if args.infrastructure_pki:
+        assert args.native and args.existing_certs
     if args.prestop_recovery:
         assert args.prestop, "planned S1 требует pre-stop fixture"
     if args.replacement_unavailable or args.replacement_interrupt:
@@ -86,7 +120,9 @@ def main():
     ctl = prefix / "bin/mmdbctl"
     user = "nobody"
     nodes = [f"127.0.0.{i}" for i in (11, 12, 13)]
-    if args.existing_certs:
+    if args.infrastructure_pki:
+        issue_infrastructure_fixture(root/"infra-pki", nodes, args.fqdn_suffix, args.infrastructure_pki == "rsa")
+    elif args.existing_certs:
         helper = Path(__file__).resolve().parents[1] / "rpm/prepare-three-nodes.py"
         sp.run([sys.executable, helper, root / "infra-pki", "mmdb-infra-test", *nodes], check=True)
     private = root / "ssh"
@@ -128,6 +164,11 @@ def main():
             config.write_text(json.dumps(dict(state_root=str(work / "state"), runtime_root=str(runtime / str(i)),
                 legacy_config=str(work / "legacy.json"), pki_root=str(work / "pki"), advertised_address=node,
                 peer_port=args.port, postgres_port=args.port+10, management_port=args.port+30, ssh_config=str(sshconf))))
+            if args.infrastructure_pki:
+                value = json.loads(config.read_text())
+                value["bootstrap_peers"] = {ip: f"{ip}.{args.fqdn_suffix}" if args.fqdn_suffix else ip for ip in nodes}
+                value["replacement_addresses"] = ["127.0.0.14"]
+                config.write_text(json.dumps(value))
             os.chmod(config, 0o644)
             configs.append(config)
             if not args.native:
@@ -227,6 +268,16 @@ def main():
                 with ctx.wrap_socket(raw,server_hostname=nodes[0]) as conn:
                     conn.sendall(b'{"nodes":')
             print("T13 partial management request disconnected",flush=True)
+            if args.infrastructure_pki:
+                outsider = root/"outside-policy"
+                outsider.mkdir(mode=0o700)
+                for src,dst in (("ca.pem","ca.crt"),("node.pem","node.crt"),("node.key","node.key")):
+                    shutil.copyfile(root/"infra-pki"/"node-5"/src, outsider/dst)
+                forbidden = native_request(outsider,nodes[0],dict(nodes=nodes,request=dict(action="probe",nodes=nodes,generated=False)))
+                assert "PEER_NOT_AUTHORIZED" in forbidden.get("error",""),forbidden
+                assert not any((c.parent/"state/initialization/plan.json").exists() for c in configs)
+                print("TLS19/TLS20 same CA outside the configured policy rejected",flush=True)
+
 
         started = time.monotonic()
         selection = [] if args.existing_certs else ["--generate-certs"]
@@ -439,7 +490,7 @@ def main():
                 amount = i
                 reading = "SELECT amount FROM accounts WHERE id=101;\n" if args.ordinary_commits and key % 5 == 0 else ""
                 statement = f"BEGIN;\n{reading}INSERT INTO accounts(id,shard,amount,token) VALUES({key},1,{amount},'{token}');\nCOMMIT;"
-                if args.closure_recovery or args.ordinary_commits or args.qualify_upgrade_pair:
+                if args.closure_recovery or args.ordinary_commits or args.qualify_upgrade_pair or args.infrastructure_pki:
                     started = time.monotonic()
                     attempt = sp.run(sql_argv(i)+["-v", "VERBOSITY=verbose"], input=statement+"\n",
                                      text=True, capture_output=True, timeout=60)
@@ -517,6 +568,35 @@ def main():
             wait_all()
             assert workers[0].poll() is None
             print("I25/I26/I27 sequential restart and quorum restoration PASS",flush=True)
+            if args.infrastructure_pki:
+                i = 3
+                pki = configs[i-1].parent/"pki"
+                ca = root/"infra-pki"
+                spec = ca/f"node-{i}"/"extensions.cnf"
+                with tempfile.TemporaryDirectory(dir=root, prefix="rotation-") as temp:
+                    tmp = Path(temp)
+                    for new_key in (False, True):
+                        before = hashlib.sha256((pki/"node.key").read_bytes()).digest()
+                        admin(i,"stop")
+                        assert workers[i-1].wait(timeout=45)==0
+                        key = tmp/"new.key" if new_key else pki/"node.key"
+                        if new_key:
+                            sp.run(["openssl","genpkey","-algorithm","EC","-pkeyopt","ec_paramgen_curve:secp384r1","-out",key],check=True)
+                        csr, leaf = tmp/"node.csr", tmp/"leaf.pem"
+                        sp.run(["openssl","req","-new","-key",key,"-subj","/CN=rotated.example.test","-out",csr],check=True)
+                        sp.run(["openssl","x509","-req","-sha384","-in",csr,"-CA",ca/"intermediate.pem","-CAkey",ca/"intermediate.key",
+                                "-set_serial","102" if new_key else "101","-days","14","-extfile",spec,"-out",leaf],check=True)
+                        staged = tmp/"node.crt"
+                        staged.write_bytes(leaf.read_bytes()+(ca/"intermediate.pem").read_bytes())
+                        for path,name in ([(staged,"node.crt"),(key,"node.key")] if new_key else [(staged,"node.crt")]):
+                            shutil.chown(path,user=user,group=user)
+                            path.chmod(0o600)
+                            os.replace(path,pki/name)
+                        assert (hashlib.sha256((pki/"node.key").read_bytes()).digest()!=before) == new_key
+                        workers[i-1]=start_member(i)
+                        wait_all()
+                        ordinary(i, 141 if new_key else 140)
+                        print("TLS13 key rotation PASS" if new_key else "TLS12 certificate rotation PASS",flush=True)
             ordinary(2, 104)
             def verify_effects(label):
                 wait_all()
@@ -564,7 +644,7 @@ def main():
                                       "digest": bytes(row["Fingerprint"]).hex()}), flush=True)
                 assert seen == set(expected)
                 print(f"{label}: {len(expected)} agreed COMMIT и exact canonical MWS", flush=True)
-                if args.closure_recovery or args.ordinary_commits or args.qualify_upgrade_pair:
+                if args.closure_recovery or args.ordinary_commits or args.qualify_upgrade_pair or args.infrastructure_pki:
                     print("closure workload accounting",json.dumps({"agreed":len(expected),
                           "confirmed":len(confirmed),"unknown":len(unknown),"refused":len(refused),"ordered_aborts":len(aborts)}),flush=True)
             verify_effects("I24/I30/I31/I33/I36 PASS")
@@ -753,7 +833,7 @@ def main():
                 for i in active_members: workers[i-1]=start_member(i)
                 verify_effects("C40 full restart PASS")
                 for i in active_members:
-                    historical_key=hashlib.sha256(b"mmdb-infra-test:baseline:1").hexdigest()[:32]
+                    historical_key=hashlib.sha256((internal[0]["cluster_id"] + ":baseline:1").encode()).hexdigest()[:32]
                     historical=json.loads(sql(i,f"SELECT mmdb_client.transaction_status('{historical_key}');"))
                     assert historical["decision"]=="COMMIT" and historical["completion"]=="RELEASED",historical
                 print("C40 historical lookup PASS",flush=True)
@@ -1107,7 +1187,7 @@ def main():
                         ordinary(i, key_base+i)
                     verify_effects(label + " exact reconciliation")
                     for i in active_members:
-                        historical_key = hashlib.sha256(b"mmdb-infra-test:baseline:1").hexdigest()[:32]
+                        historical_key = hashlib.sha256((internal[0]["cluster_id"] + ":baseline:1").encode()).hexdigest()[:32]
                         historical = json.loads(sql(i, f"SELECT mmdb_client.transaction_status('{historical_key}');"))
                         assert historical["decision"] == "COMMIT" and historical["completion"] == "RELEASED"
                     print(label, "PASS process-level offline transition; systemd NOT_RUN", flush=True)
@@ -1269,7 +1349,7 @@ def main():
                 last_stop_id=operation
                 verify_effects("P39/P40 user data and canonical MWS PASS")
                 for i in active_members:
-                    historical_key=hashlib.sha256(b"mmdb-infra-test:baseline:1").hexdigest()[:32]
+                    historical_key=hashlib.sha256((internal[0]["cluster_id"] + ":baseline:1").encode()).hexdigest()[:32]
                     historical=json.loads(sql(i,f"SELECT mmdb_client.transaction_status('{historical_key}');"))
                     assert historical["decision"]=="COMMIT" and historical["completion"]=="RELEASED",historical
                 print("P40 historical lookup PASS",flush=True)
@@ -1318,8 +1398,12 @@ def main():
                 shutil.copyfile(ca/"ca.pem",pki/"ca.crt")
                 ext = ca/"replacement.cnf"
                 ext.write_text("basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth,clientAuth\nsubjectAltName=IP:127.0.0.14,URI:urn:mmdb:mmdb-infra-test:4\n")
-                sp.run(["openssl","req","-new","-newkey","ed25519","-noenc","-keyout",pki/"node.key","-out",ca/"replacement.csr","-subj","/CN=MMDB replacement"],check=True)
-                sp.run(["openssl","x509","-req","-in",ca/"replacement.csr","-CA",ca/"ca.pem","-CAkey",ca/"ca.key","-set_serial","4","-days","30","-extfile",ext,"-out",pki/"node.crt"],check=True)
+                if args.infrastructure_pki:
+                    for src,dst in (("node.pem","node.crt"),("node.key","node.key")):
+                        shutil.copyfile(ca/"node-4"/src,pki/dst)
+                else:
+                    sp.run(["openssl","req","-new","-newkey","ed25519","-noenc","-keyout",pki/"node.key","-out",ca/"replacement.csr","-subj","/CN=MMDB replacement"],check=True)
+                    sp.run(["openssl","x509","-req","-in",ca/"replacement.csr","-CA",ca/"ca.pem","-CAkey",ca/"ca.key","-set_serial","4","-days","30","-extfile",ext,"-out",pki/"node.crt"],check=True)
                 for path in pki.iterdir():
                     shutil.chown(path,user=user,group=user)
                     path.chmod(0o600)
@@ -1445,7 +1529,7 @@ def main():
                 ordinary(4,110)
                 verify_effects("M24 full restart after replacement PASS")
                 for i in active_members:
-                    historical_key=hashlib.sha256(b"mmdb-infra-test:baseline:1").hexdigest()[:32]
+                    historical_key=hashlib.sha256((internal[0]["cluster_id"] + ":baseline:1").encode()).hexdigest()[:32]
                     historical=json.loads(sql(i,f"SELECT mmdb_client.transaction_status('{historical_key}');"))
                     assert historical["decision"]=="COMMIT" and historical["completion"]=="RELEASED",historical
                 print("M23 historical lookup after replacement PASS",flush=True)

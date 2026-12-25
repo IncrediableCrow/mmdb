@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/netip"
 	"os"
@@ -31,10 +32,11 @@ import (
 const managementLimit = 64 << 10
 
 type managementPlan struct {
-	Cluster   string
-	Nodes     []string
-	Generated bool
-	CA        string
+	BootstrapPeers map[string]string `json:"bootstrap_peers,omitempty"`
+	Cluster        string
+	Nodes          []string
+	Generated      bool
+	CA             string
 }
 
 type managementRequest struct {
@@ -93,8 +95,8 @@ func managementTLS(d InitializationDefaults) (*tls.Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, _, err = managementIdentity(cert.Leaf); err != nil {
-		return nil, err
+	if cert.Leaf == nil {
+		return nil, errors.New("CERTIFICATE_CHAIN_INVALID")
 	}
 	raw, err := os.ReadFile(ca)
 	if err != nil {
@@ -109,12 +111,46 @@ func managementTLS(d InitializationDefaults) (*tls.Config, error) {
 
 func managementAuthorize(ctx context.Context, d InitializationDefaults, self, peer *x509.Certificate, req managementRequest) error {
 	cluster, local, err := managementIdentity(self)
-	if err != nil {
-		return err
-	}
-	remoteCluster, remote, err := managementIdentity(peer)
-	if err != nil || remoteCluster != cluster {
-		return errors.New("неразрешённый trust domain")
+	remoteCluster, remote, remoteErr := managementIdentity(peer)
+	infrastructure := self != nil && len(self.URIs) == 0
+	if infrastructure {
+		if len(d.BootstrapPeers) == 0 {
+			return errors.New("BOOTSTRAP_POLICY_REQUIRED")
+		}
+		var candidate struct {
+			Action     string
+			Address    string
+			Enrollment gcs.LearnerEnrollment
+		}
+		if !req.Lock && json.Unmarshal(req.Request, &candidate) == nil &&
+			(candidate.Action == "candidate-info" || candidate.Action == "enroll") {
+			return authorizeInfrastructureCandidate(d, self, peer, candidate.Action, candidate.Address, candidate.Enrollment)
+		}
+		if len(req.Nodes) == 0 && !req.Lock {
+			// Только read-only liveness без согласованного результата.
+			var observed struct{ Action string }
+			if json.Unmarshal(req.Request, &observed) != nil || observed.Action != "observe" {
+				return errors.New("PEER_NOT_AUTHORIZED")
+			}
+			for address := range d.BootstrapPeers {
+				req.Nodes = append(req.Nodes, address)
+			}
+			slices.SortFunc(req.Nodes, func(a, b string) int {
+				left, _ := netip.ParseAddr(a)
+				right, _ := netip.ParseAddr(b)
+				return left.Compare(right)
+			})
+		}
+		local, err = infrastructureMember(self, d.BootstrapPeers, req.Nodes)
+		if err != nil {
+			return err
+		}
+		remote, err = infrastructureMember(peer, d.BootstrapPeers, req.Nodes)
+		if err != nil {
+			return err
+		}
+	} else if err != nil || remoteErr != nil || remoteCluster != cluster {
+		return errors.New("MEMBERSHIP_IDENTITY_MISMATCH")
 	}
 	var operation struct {
 		Action     string
@@ -127,7 +163,7 @@ func managementAuthorize(ctx context.Context, d InitializationDefaults, self, pe
 			return nil
 		}
 		if operation.Action == "candidate-info" || operation.Action == "enroll" {
-			if local <= 3 || self.VerifyHostname(operation.Address) != nil || local == remote {
+			if infrastructure || local <= 3 || self.VerifyHostname(operation.Address) != nil || local == remote {
 				return errors.New("неверная candidate identity")
 			}
 			if operation.Action == "candidate-info" {
@@ -166,26 +202,28 @@ func managementAuthorize(ctx context.Context, d InitializationDefaults, self, pe
 		}
 		previous = addr
 	}
-	if self.VerifyHostname(req.Nodes[local-1]) != nil || peer.VerifyHostname(req.Nodes[remote-1]) != nil {
+	if !infrastructure && (self.VerifyHostname(req.Nodes[local-1]) != nil || peer.VerifyHostname(req.Nodes[remote-1]) != nil) {
 		return errors.New("TLS SAN не соответствует initial member")
 	}
 	path := filepath.Join(d.StateRoot, "initialization", "plan.json")
 	raw, err := os.ReadFile(path)
 	var plan managementPlan
 	if err == nil {
-		if json.Unmarshal(raw, &plan) != nil || plan.Cluster != cluster || !slices.Equal(plan.Nodes, req.Nodes) {
+		if json.Unmarshal(raw, &plan) != nil || !slices.Equal(plan.Nodes, req.Nodes) ||
+			!(infrastructure && maps.Equal(plan.BootstrapPeers, d.BootstrapPeers) || !infrastructure && len(plan.BootstrapPeers) == 0 && plan.Cluster == cluster) {
 			return errors.New("несовместимый durable plan")
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	var fields struct {
-		Action    string
-		Nodes     []string
-		Cluster   string
-		CA        string
-		Generated bool
-		Plan      managementPlan
+		Action         string
+		Nodes          []string
+		Cluster        string
+		CA             string
+		BootstrapPeers map[string]string `json:"bootstrap_peers"`
+		Generated      bool
+		Plan           managementPlan
 	}
 	if !req.Lock {
 		if json.Unmarshal(req.Request, &fields) != nil {
@@ -202,7 +240,9 @@ func managementAuthorize(ctx context.Context, d InitializationDefaults, self, pe
 			}
 		}
 		if fields.Action == "create" && len(raw) == 0 {
-			if fields.Generated || fields.Cluster != cluster {
+			if fields.Generated || fields.Cluster != cluster ||
+				infrastructure && !maps.Equal(fields.BootstrapPeers, d.BootstrapPeers) ||
+				!infrastructure && len(fields.BootstrapPeers) != 0 {
 				return errors.New("native create требует локальную PKI")
 			}
 			ca, _, _, e := managementPKI(d)
@@ -215,7 +255,9 @@ func managementAuthorize(ctx context.Context, d InitializationDefaults, self, pe
 			}
 		}
 		if fields.Action == "reserve" {
-			if fields.Plan.Cluster != cluster || !slices.Equal(fields.Plan.Nodes, req.Nodes) || (fields.Plan.Generated && len(raw) == 0) {
+			if !slices.Equal(fields.Plan.Nodes, req.Nodes) ||
+				infrastructure && (fields.Plan.Generated || !name.MatchString(fields.Plan.Cluster) || !maps.Equal(fields.Plan.BootstrapPeers, d.BootstrapPeers)) ||
+				!infrastructure && (fields.Plan.Cluster != cluster || len(fields.Plan.BootstrapPeers) != 0 || fields.Plan.Generated && len(raw) == 0) {
 				return errors.New("неверный reservation")
 			}
 			ca, _, _, e := managementPKI(d)
@@ -392,4 +434,56 @@ func startManagement(ctx context.Context, d InitializationDefaults, path string)
 		mu.Unlock()
 		wg.Wait()
 	}, nil
+}
+
+func authorizeInfrastructureCandidate(d InitializationDefaults, self, peer *x509.Certificate, action, address string, e gcs.LearnerEnrollment) error {
+	if !slices.Contains(d.ReplacementAddresses, address) || !exactInfrastructureSAN(self, address) {
+		return errors.New("PEER_NOT_AUTHORIZED: candidate address")
+	}
+	matches := 0
+	for _, identity := range d.BootstrapPeers {
+		if exactInfrastructureSAN(self, identity) {
+			return errors.New("PEER_IDENTITY_AMBIGUOUS: candidate SAN")
+		}
+		if exactInfrastructureSAN(peer, identity) {
+			matches++
+		}
+	}
+	for _, ip := range d.ReplacementAddresses {
+		if ip != address && exactInfrastructureSAN(self, ip) {
+			return errors.New("PEER_IDENTITY_AMBIGUOUS: candidate SAN")
+		}
+		if ip != address && exactInfrastructureSAN(peer, ip) {
+			matches++
+		}
+	}
+	if matches != 1 {
+		return errors.New("PEER_NOT_AUTHORIZED: candidate requester")
+	}
+	if action == "candidate-info" {
+		return nil
+	}
+	host, _, err := net.SplitHostPort(e.Endpoint)
+	if err != nil || host != address || !e.Valid() || !infrastructureBinding(self, d.BootstrapPeers, gcs.MemberBinding{Endpoint: e.Endpoint, Certificate: e.Certificate}) {
+		return errors.New("MEMBERSHIP_IDENTITY_MISMATCH: enrollment")
+	}
+	nodes := make([]string, 0, 3)
+	for ip := range d.BootstrapPeers {
+		nodes = append(nodes, ip)
+	}
+	slices.SortFunc(nodes, func(a, b string) int {
+		left, _ := netip.ParseAddr(a)
+		right, _ := netip.ParseAddr(b)
+		return left.Compare(right)
+	})
+	for i, id := range e.Survivors {
+		if b := e.WitnessBindings[i]; b.Valid() {
+			if infrastructureBinding(peer, d.BootstrapPeers, b) {
+				return nil
+			}
+		} else if mapped, err := infrastructureMember(peer, d.BootstrapPeers, nodes); err == nil && protocol.MemberID(mapped) == id {
+			return nil
+		}
+	}
+	return errors.New("PEER_NOT_AUTHORIZED: enrollment witness")
 }

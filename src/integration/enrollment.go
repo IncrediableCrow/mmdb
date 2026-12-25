@@ -38,7 +38,7 @@ func (p *peerNetwork) serveLearnerEnrollment(w http.ResponseWriter, r *http.Requ
 	}
 	link := p.link(peer.Member)
 	if link == nil || link.address != challenge.Enrollment.Endpoint ||
-		enrollmentCertificate(r.TLS.PeerCertificates[0].Raw) != challenge.Enrollment.Certificate {
+		link.binding.Certificate != challenge.Enrollment.Certificate || !p.hasBinding(r.TLS.PeerCertificates[0], peer.Member, link.binding) {
 		http.Error(w, "endpoint или сертификат расходится с enrollment", http.StatusForbidden)
 		return
 	}

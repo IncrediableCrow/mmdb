@@ -87,6 +87,29 @@ func peerHasIdentity(cert *x509.Certificate, want string) bool {
 	return cert != nil && len(cert.URIs) == 1 && cert.URIs[0].String() == want
 }
 
+func (p *peerNetwork) hasIdentity(cert *x509.Certificate, id protocol.MemberID) bool {
+	policy := p.r.c.Node.BootstrapPeers
+	if len(policy) == 0 {
+		return peerHasIdentity(cert, p.identity(id))
+	}
+	members := p.r.c.Members
+	nodes := make([]string, len(members))
+	for i, member := range members {
+		host, _, _ := net.SplitHostPort(member.Peer)
+		nodes[i] = host
+	}
+	member, err := infrastructureMember(cert, policy, nodes)
+	return err == nil && protocol.MemberID(member) == id
+}
+
+func (p *peerNetwork) hasBinding(cert *x509.Certificate, id protocol.MemberID, binding gcs.MemberBinding) bool {
+	policy := p.r.c.Node.BootstrapPeers
+	if len(policy) != 0 && binding.Certificate != "" {
+		return infrastructureBinding(cert, policy, binding)
+	}
+	return p.hasIdentity(cert, id) && (binding.Certificate == "" || enrollmentCertificate(cert.Raw) == binding.Certificate)
+}
+
 func newPeerNetwork(r *cluster) (*peerNetwork, error) {
 	cfg := r.c.Node
 	info, err := os.Stat(cfg.Key)
@@ -106,11 +129,13 @@ func newPeerNetwork(r *cluster) (*peerNetwork, error) {
 		return nil, errors.New("неверный TLS CA")
 	}
 	p := &peerNetwork{r: r, self: r.member(cfg.Member), peers: make(map[protocol.MemberID]*peerLink), transfers: make(chan struct{}, 2), archiveAcquisition: make(chan struct{}, 1)}
-	if !peerHasIdentity(cert.Leaf, p.identity(cfg.Member)) {
-		return nil, errors.New("локальный TLS сертификат не соответствует member identity")
-	}
-	if cfg.Enrollment != nil && cfg.Enrollment.Certificate != enrollmentCertificate(cert.Leaf.Raw) {
-		return nil, errors.New("локальный сертификат расходится с enrollment")
+	if cfg.Enrollment != nil {
+		binding := gcs.MemberBinding{Endpoint: cfg.Enrollment.Endpoint, Certificate: cfg.Enrollment.Certificate}
+		if !p.hasBinding(cert.Leaf, cfg.Member, binding) {
+			return nil, errors.New("MEMBERSHIP_IDENTITY_MISMATCH: enrollment")
+		}
+	} else if !p.hasIdentity(cert.Leaf, cfg.Member) {
+		return nil, errors.New("MEMBERSHIP_IDENTITY_MISMATCH: local certificate")
 	}
 	p.tls = &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: roots}
 	for _, m := range r.c.peers() {
@@ -130,15 +155,17 @@ func newPeerNetwork(r *cluster) (*peerNetwork, error) {
 }
 
 func (p *peerNetwork) makeLink(id protocol.MemberID, binding gcs.MemberBinding) *peerLink {
-	want := p.identity(id)
+	host, _, _ := net.SplitHostPort(binding.Endpoint)
 	config := &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: p.tls.ClientCAs, Certificates: p.tls.Certificates,
 		VerifyConnection: func(s tls.ConnectionState) error {
-			if len(s.PeerCertificates) == 0 || !peerHasIdentity(s.PeerCertificates[0], want) ||
-				binding.Certificate != "" && enrollmentCertificate(s.PeerCertificates[0].Raw) != binding.Certificate {
+			if len(s.PeerCertificates) == 0 || !p.hasBinding(s.PeerCertificates[0], id, binding) {
 				return errors.New("неверная TLS identity peer")
 			}
 			return nil
 		}}
+	if identity := p.r.c.Node.BootstrapPeers[host]; identity != "" {
+		config.ServerName = identity
+	}
 	ctx, cancel := context.WithCancel(p.r.ctx)
 	client := func(maxConnections int) *http.Client {
 		return &http.Client{Timeout: p.r.c.timeout(),
@@ -483,24 +510,32 @@ func (p *peerNetwork) authenticate(r *http.Request) (gcs.Peer, bool) {
 		r.Header.Get("X-MMDB-Development") != strconv.FormatBool(id.DevelopmentCapacity) {
 		return gcs.Peer{}, false
 	}
+	var matched protocol.MemberID
+	var matchedLink *peerLink
 	for _, peer := range p.peerIDs() {
 		link := p.link(peer)
-		if link != nil && peerHasIdentity(r.TLS.PeerCertificates[0], p.identity(peer)) &&
-			(link.binding.Certificate == "" || enrollmentCertificate(r.TLS.PeerCertificates[0].Raw) == link.binding.Certificate) {
-			node := p.self.node.Load()
-			if p.r.c.Dynamic && (r.URL.Path != "/v1/raft" || link.binding.Certificate != "" &&
-				(node == nil || node.Status().Applied != 0)) {
-				if node == nil {
-					return gcs.Peer{}, false
-				}
-				membership, err := node.CurrentMembership(r.Context())
-				if err != nil || !membership.Contains(p.self.spec.ID) || !membership.Contains(peer) {
-					return gcs.Peer{}, false
-				}
+		if link != nil && p.hasBinding(r.TLS.PeerCertificates[0], peer, link.binding) {
+			if matched != 0 {
+				return gcs.Peer{}, false
 			}
-			return gcs.Peer{Cluster: id.Cluster, Member: peer, Epoch: id.Epoch, Version: id.Version}, true
+			matched, matchedLink = peer, link
 		}
 	}
+	if matchedLink != nil {
+		node := p.self.node.Load()
+		if p.r.c.Dynamic && (r.URL.Path != "/v1/raft" || matchedLink.binding.Certificate != "" &&
+			(node == nil || node.Status().Applied != 0)) {
+			if node == nil {
+				return gcs.Peer{}, false
+			}
+			membership, err := node.CurrentMembership(r.Context())
+			if err != nil || !membership.Contains(p.self.spec.ID) || !membership.Contains(matched) {
+				return gcs.Peer{}, false
+			}
+		}
+		return gcs.Peer{Cluster: id.Cluster, Member: matched, Epoch: id.Epoch, Version: id.Version}, true
+	}
+
 	return gcs.Peer{}, false
 }
 

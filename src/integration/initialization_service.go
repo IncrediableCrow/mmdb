@@ -13,16 +13,18 @@ import (
 )
 
 type InitializationDefaults struct {
-	StateRoot         string `json:"state_root"`
-	RuntimeRoot       string `json:"runtime_root"`
-	LegacyConfig      string `json:"legacy_config"`
-	PKIRoot           string `json:"pki_root"`
-	AdvertisedAddress string `json:"advertised_address"`
-	PeerPort          uint16 `json:"peer_port"`
-	PostgresPort      uint16 `json:"postgres_port"`
-	ManagementAddress string `json:"management_address,omitempty"`
-	ManagementPort    uint16 `json:"management_port,omitempty"`
-	SSHConfig         string `json:"ssh_config,omitempty"`
+	ReplacementAddresses []string          `json:"replacement_addresses,omitempty"`
+	BootstrapPeers       map[string]string `json:"bootstrap_peers,omitempty"`
+	StateRoot            string            `json:"state_root"`
+	RuntimeRoot          string            `json:"runtime_root"`
+	LegacyConfig         string            `json:"legacy_config"`
+	PKIRoot              string            `json:"pki_root"`
+	AdvertisedAddress    string            `json:"advertised_address"`
+	PeerPort             uint16            `json:"peer_port"`
+	PostgresPort         uint16            `json:"postgres_port"`
+	ManagementAddress    string            `json:"management_address,omitempty"`
+	ManagementPort       uint16            `json:"management_port,omitempty"`
+	SSHConfig            string            `json:"ssh_config,omitempty"`
 }
 
 type initializationLaunch struct {

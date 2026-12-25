@@ -40,6 +40,7 @@ type Member struct {
 }
 
 type NodeProfile struct {
+	BootstrapPeers map[string]string      `json:"bootstrap_peers,omitempty"`
 	EnrollmentPort uint16                 `json:"learner_port,omitempty"`
 	Enrollment     *gcs.LearnerEnrollment `json:"learner_enrollment,omitempty"`
 	AutoSST        bool                   `json:"auto_sst,omitempty"`

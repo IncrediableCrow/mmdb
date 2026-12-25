@@ -102,6 +102,28 @@ def openssl(*args, body=None):
     return command(["openssl", *args], body=body)
 
 
+def certificate_names(path):
+    san = openssl("x509", "-in", path, "-noout", "-ext", "subjectAltName")
+    return [entry.strip() for line in san.splitlines()[1:] for entry in line.split(",")]
+
+
+def verification_flag(address):
+    return "-verify_ip" if re.fullmatch(r"[0-9.]+", address) else "-verify_hostname"
+
+
+def verify_certificate(ca, cert, purpose, address):
+    # Первый PEM — leaf, следующие PEM предоставляют intermediate chain.
+    openssl("verify", "-purpose", purpose, "-CAfile", ca, "-untrusted", cert,
+            verification_flag(address), address, cert)
+
+
+def infrastructure_match(names, policy, endpoint):
+    identity = policy.get(endpoint, "")
+    require(identity and "*" not in identity, "PEER_NOT_AUTHORIZED: bootstrap identity")
+    expected = ("IP Address:" if verification_flag(identity) == "-verify_ip" else "DNS:") + identity
+    return expected.lower() in {entry.lower() for entry in names}
+
+
 class Agent:
     def __init__(self, path):
         self.d = read(Path(path))
@@ -123,18 +145,31 @@ class Agent:
         root = Path(self.d["pki_root"])
         return root / "ca.crt", root / "node.crt", root / "node.key"
 
-    def certificate(self, generated, addr):
+    def certificate(self, generated, addr, candidate=False):
         ca, cert, key = self.pki(generated)
         require(key.stat().st_mode & 0o077 == 0, "private key должен быть закрыт от других пользователей")
+        policy = self.d.get("bootstrap_peers", {}) if not generated else {}
+        names = certificate_names(cert)
+        identities = [entry[4:] for entry in names if entry.startswith("URI:")]
+        identity = addr
+        if not identities:
+            require(policy, "BOOTSTRAP_POLICY_REQUIRED")
+            if candidate:
+                require(addr in self.d.get("replacement_addresses", []), "PEER_NOT_AUTHORIZED: candidate address")
+                policy = {**policy, **{ip: ip for ip in self.d["replacement_addresses"]}}
+            require([endpoint for endpoint in policy if infrastructure_match(names, policy, endpoint)] == [addr],
+                    "PEER_IDENTITY_AMBIGUOUS or PEER_NOT_AUTHORIZED")
+            identity = policy[addr]
         for purpose in ("sslclient", "sslserver"):
-            openssl("verify", "-purpose", purpose, "-CAfile", ca, "-verify_ip", addr, cert)
+            verify_certificate(ca, cert, purpose, identity)
         require(openssl("x509", "-in", cert, "-pubkey", "-noout") ==
                 openssl("pkey", "-in", key, "-pubout"), "сертификат и ключ различаются")
-        san = openssl("x509", "-in", cert, "-noout", "-ext", "subjectAltName")
-        identities = re.findall(r"URI:urn:mmdb:([a-z][a-z0-9_-]{0,47}):([0-9]+)", san)
-        require(len(identities) == 1, "требуется URI identity MMDB")
-        return {"cluster": identities[0][0], "member": int(identities[0][1]),
-                "ca": ca.read_text()}
+        if not identities:
+            return dict(cluster=None, member=None, ca=ca.read_text(), bootstrap_peers=policy)
+        require(len(identities) == 1 and re.fullmatch(r"urn:mmdb:[a-z][a-z0-9_-]{0,47}:[1-9][0-9]*", identities[0]),
+                "MEMBERSHIP_IDENTITY_MISMATCH")
+        _, _, cluster, member = identities[0].split(":")
+        return dict(cluster=cluster, member=int(member), ca=ca.read_text())
 
     def fresh(self):
         require(not Path(self.d["legacy_config"]).exists(), "существует legacy cluster")
@@ -156,7 +191,7 @@ class Agent:
                              peer=f'{addr}:{self.d["peer_port"]}')
                         for i, addr in enumerate(plan["nodes"], 1)],
                     node=dict(member=member, ca=str(ca), certificate=str(cert), key=str(key),
-                              principal=plan["principal"], **({"auto_sst": True} if plan.get("auto_sst") else {}),
+                              principal=plan["principal"], **({"bootstrap_peers": plan["bootstrap_peers"]} if plan.get("bootstrap_peers") else {}), **({"auto_sst": True} if plan.get("auto_sst") else {}),
                               **({"learner_port": self.d["postgres_port"] + 3, "learner_enrollment": enrollment} if enrollment else {})))
 
     def admin(self, action, *args, allowed=(0,)):
@@ -250,6 +285,10 @@ class Agent:
             plan["ca"] = ca.read_text()
         else:
             plan["ca"] = request["ca"]
+            if request.get("bootstrap_peers"):
+                require(request["bootstrap_peers"] == self.d.get("bootstrap_peers") and
+                        set(request["bootstrap_peers"]) == set(plan["nodes"]), "PEER_NOT_AUTHORIZED")
+                plan["bootstrap_peers"] = request["bootstrap_peers"]
         save(self.planfile, plan, exclusive=True)
         return plan
 
@@ -263,6 +302,9 @@ class Agent:
                 and re.fullmatch(r"[A-Z2-7]{32}", plan["password"]),
                 "несовместимая bootstrap запись")
         self.member(plan["nodes"])
+        if plan.get("bootstrap_peers"):
+            require(not plan["generated"] and plan["bootstrap_peers"] == self.d.get("bootstrap_peers")
+                    and set(plan["bootstrap_peers"]) == set(plan["nodes"]), "PEER_NOT_AUTHORIZED")
         existing = read(self.planfile)
         if existing:
             require(existing == plan, "несовместимая durable bootstrap identity")
@@ -391,7 +433,9 @@ class Agent:
 
     def validate_certificate(self, plan, member):
         cert = self.certificate(plan["generated"], plan["nodes"][member-1])
-        require(cert == dict(cluster=plan["cluster"], member=member, ca=plan["ca"]),
+        expected = (dict(cluster=None, member=None, ca=plan["ca"], bootstrap_peers=plan["bootstrap_peers"])
+                    if plan.get("bootstrap_peers") else dict(cluster=plan["cluster"], member=member, ca=plan["ca"]))
+        require(cert == expected,
                 "сертификат не соответствует bootstrap identity")
 
     def bootstrap(self, plan, enrollment=None):
@@ -565,11 +609,16 @@ class Native:
             self.tls = ssl.create_default_context(cafile=str(root / "ca.crt"))
             self.tls.minimum_version = ssl.TLSVersion.TLSv1_3
             self.tls.load_cert_chain(str(root / "node.crt"), str(root / "node.key"))
-            san = openssl("x509", "-in", root / "node.crt", "-noout", "-ext", "subjectAltName")
-            identities = re.findall(r"URI:(urn:mmdb:[a-z][a-z0-9_-]{0,47}:[0-9]+)", san)
-            require(len(identities) == 1 and re.fullmatch(r"urn:mmdb:[a-z][a-z0-9_-]{0,47}:[123]", identities[0]),
-                    "неверная management TLS identity")
-            self.cluster = identities[0].rsplit(":", 1)[0]
+            names = certificate_names(root / "node.crt")
+            identities = [entry[4:] for entry in names if entry.startswith("URI:")]
+            self.policy = config.get("bootstrap_peers", {}) if not identities else {}
+            self.cluster = None
+            if identities:
+                require(len(identities) == 1 and re.fullmatch(r"urn:mmdb:[a-z][a-z0-9_-]{0,47}:[123]", identities[0]),
+                        "MEMBERSHIP_IDENTITY_MISMATCH")
+                self.cluster = identities[0].rsplit(":", 1)[0]
+            else:
+                require(self.policy, "BOOTSTRAP_POLICY_REQUIRED")
         except (OSError, ssl.SSLError, KeyError) as exc:
             raise RuntimeError("management PKI недоступна или недействительна; установите ca.crt, node.crt и node.key") from exc
 
@@ -577,11 +626,20 @@ class Native:
         sock = socket.create_connection((host, self.config.get("management_port", 57432)), timeout=10)
         conn = sock
         try:
-            conn = self.tls.wrap_socket(sock, server_hostname=host)
             nodes = sorted(self.hosts, key=ipaddress.IPv4Address)
-            identity = f"{self.cluster}:{nodes.index(host)+1}"
-            identities = [value for kind, value in conn.getpeercert().get("subjectAltName", ()) if kind == "URI"]
-            require(identities == [identity], "management peer identity mismatch")
+            if self.policy:
+                require(set(nodes) == set(self.policy), "PEER_NOT_AUTHORIZED: bootstrap topology")
+            requested = self.hosts[host] if self.policy else host
+            conn = self.tls.wrap_socket(sock, server_hostname=requested)
+            san = conn.getpeercert().get("subjectAltName", ())
+            identities = [value for kind, value in san if kind == "URI"]
+            if self.policy:
+                names = [("IP Address" if kind == "IP Address" else kind) + ":" + value for kind, value in san]
+                require(not identities and [endpoint for endpoint in nodes if infrastructure_match(names, self.policy, endpoint)] == [host],
+                        "PEER_NOT_AUTHORIZED or PEER_IDENTITY_AMBIGUOUS")
+                require(infrastructure_match(names, {host: requested}, host), "CERTIFICATE_DNS_OR_IP_MISMATCH")
+            else:
+                require(identities == [f"{self.cluster}:{nodes.index(host)+1}"], "MEMBERSHIP_IDENTITY_MISMATCH")
             conn.settimeout(300)
             conn.sendall(json.dumps(dict(nodes=nodes, lock=lock, request=request)).encode()+b"\n")
             return conn
@@ -679,10 +737,15 @@ def initialize_once(args):
     request = dict(action="create", nodes=nodes, profile=profile, generated=generated)
     if not generated and not existing:
         certs = [p["certificate"] for p in probes]
-        require([p["member"] for p in certs] == [1, 2, 3] and
-                len({p["cluster"] for p in certs}) == len({p["ca"] for p in certs}) == 1,
-                "несовместимые сертификаты")
-        request.update(cluster=certs[0]["cluster"], ca=certs[0]["ca"])
+        require(len({p["ca"] for p in certs}) == 1, "несовместимые CA")
+        if getattr(ssh, "policy", None):
+            require(all(p.get("bootstrap_peers") == ssh.policy and p["member"] is None for p in certs),
+                    "PEER_NOT_AUTHORIZED: bootstrap policies differ")
+            request.update(bootstrap_peers=ssh.policy, cluster="", ca=certs[0]["ca"])
+        else:
+            require([p["member"] for p in certs] == [1, 2, 3] and len({p["cluster"] for p in certs}) == 1,
+                    "несовместимые сертификаты")
+            request.update(cluster=certs[0]["cluster"], ca=certs[0]["ca"])
     if args.dry_run:
         return dict(state="VALIDATED", nodes=nodes, profile=profile)
     if len(existing) == 3 and all(p["complete"] for p in probes):

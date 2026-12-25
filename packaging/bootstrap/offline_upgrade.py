@@ -17,7 +17,7 @@ import subprocess
 import tempfile
 import time
 
-from initialize import CTL, command, digest, read, require, save, sync_directory, planned_stop
+from initialize import CTL, certificate_names, command, digest, infrastructure_match, read, require, save, sync_directory, planned_stop, verify_certificate
 from types import SimpleNamespace
 from membership import local_admin
 
@@ -75,9 +75,16 @@ def validate_bundle(path, config, common, phase):
             sig.write_bytes(base64.b64decode(proof["signature"], validate=True))
             address = next(item["peer"].rsplit(":", 1)[0] for item in config["members"]
                            if item["id"] == member)
-            command(["openssl", "verify", "-purpose", "sslclient", "-CAfile",
-                     config["node"]["ca"], "-verify_ip", address, cert])
-            require(identity(cert) == (common["cluster"], member), "INVALID_CERTIFICATE_IDENTITY")
+            policy = config["node"].get("bootstrap_peers", {})
+            if policy:
+                names = certificate_names(cert)
+                require(not any(entry.startswith("URI:") for entry in names)
+                        and [ip for ip in policy if infrastructure_match(names, policy, ip)] == [address],
+                        "MEMBERSHIP_IDENTITY_MISMATCH: upgrade proof")
+                verify_certificate(config["node"]["ca"], cert, "sslclient", policy[address])
+            else:
+                verify_certificate(config["node"]["ca"], cert, "sslclient", address)
+                require(identity(cert) == (common["cluster"], member), "INVALID_CERTIFICATE_IDENTITY")
             pub.write_text(command(["openssl", "x509", "-in", cert, "-pubkey", "-noout"]))
             command(["openssl", "pkeyutl", "-verify", "-rawin", "-pubin", "-inkey", pub,
                      "-sigfile", sig, "-in", body])
