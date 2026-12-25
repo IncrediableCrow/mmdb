@@ -1,0 +1,42 @@
+--- a/execution_trial.h
++++ b/execution_trial.h
+@@ -50 +50,7 @@
+-		if (!diag.active) diag_begin();
++		/* Simple Query enters the hook before start_xact_command.
++         * Never restart a running Bind timer. */
++        if (p122e_commit && StatementTimeout > 0 &&
++            (TransactionTimeout == 0 || StatementTimeout < TransactionTimeout) &&
++            !get_timeout_active(STATEMENT_TIMEOUT))
++            enable_timeout_after(STATEMENT_TIMEOUT, StatementTimeout);
++        if (!diag.active) diag_begin();
+@@ -52 +58,3 @@
+-		p122d_ipc(request, reply, sizeof(reply), true);
++		execution_open_wait = p122e_commit;
++        p122d_ipc(request, reply, sizeof(reply), true);
++        execution_open_wait = false;
+@@ -80,2 +88,8 @@
+-		if (p122d_fd >= 0)
+-			close(p122d_fd);
++		/* Only this new IPC session, before parsing EXEC_READY.
++         * The executor cannot have consumed the permission. */
++        if (execution_open_wait && p122d_fd >= 0)
++            (void) send(p122d_fd, "DECLINE_OPEN\n", sizeof("DECLINE_OPEN\n") - 1,
++                        MSG_NOSIGNAL | MSG_DONTWAIT);
++        execution_open_wait = false;
++        if (p122d_fd >= 0)
++            close(p122d_fd);
+--- a/transaction_adapter.h
++++ b/transaction_adapter.h
+@@ -130,0 +131 @@
++static bool execution_open_wait;
+@@ -304,0 +306,10 @@
++#if MMDB_HOOK_ABI >= 5 && MMDB_TRANSPARENT_TRIAL && defined(POLLRDHUP)
++        if (rc == 0 && execution_open_wait && MyProcPort)
++        {
++            struct pollfd client = {.fd = MyProcPort->sock, .events = POLLRDHUP};
++            if (poll(&client, 1, 0) > 0 &&
++                (client.revents & (POLLRDHUP | POLLERR | POLLHUP)))
++                ereport(ERROR, (errcode(ERRCODE_CONNECTION_FAILURE),
++                                errmsg("MMDB: клиент отключился до допуска")));
++        }
++#endif

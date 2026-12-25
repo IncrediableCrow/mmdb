@@ -61,27 +61,37 @@ const (
 	FinalizationFailures
 	ReadinessTransitions
 	Barriers
+	QueueEvents
+	ReserveOne
+	ReserveTwo
+	DomainTransitions
 )
 
 func counter(name, help, label, values string) family {
 	return family{name, help, label, strings.Fields(values), false}
 }
 
+const reserveResults = "local_busy pending_unknown boundary_occupied agreed_occupied reserved unknown authority unavailable other"
+
 var families = [...]family{
+	QueueEvents:          counter("admission_queue_events_total", "Local FIFO transitions and rechecks.", "event", "queued dequeued overflow timeout cancelled signal fallback retry"),
+	ReserveOne:           counter("reserve_domain_1_total", "Local reserve checks for domain one.", "result", reserveResults),
+	ReserveTwo:           counter("reserve_domain_2_total", "Local reserve checks for domain two.", "result", reserveResults),
+	DomainTransitions:    counter("execution_transitions_total", "Origin adapter execution boundaries, not proof of client receipt.", "phase", "permission_sent sql_observed finalize decision_pending post_lock revoke"),
 	BackendEvents:        counter("backend_events_total", "Received backend boundaries. Begin counts frontend entries, ack is IPC evidence only.", "event", "begin step ack error"),
 	BackendErrors:        counter("backend_errors_total", "Managed errors observed at the PostgreSQL log hook.", "sqlstate", "57P03 55P03 40001 40003 08006 57P01 57014 55000 other"),
 	BackendStageFailures: counter("backend_stage_failures_total", "Managed backend errors by last observed stage.", "stage", BackendStages),
 	BackendRefusals:      counter("backend_refusals_total", "Observed 57P03 by backend check.", "stage", BackendStages),
-	BackendLoss:          counter("backend_event_losses_total", "Reported earlier send failures or invalid local events. Lower bound.", "cause", "send invalid"),
+	BackendLoss:          counter("backend_event_losses_total", "Reported earlier send failures or invalid local events. Lower bound.", "cause", "send invalid consumer"),
 	ReadinessTransitions: counter("applied_readiness_transitions_total", "Local member readiness at the applied RELEASE floor, including replay.", "to", "ready behind"),
 	Barriers:             counter("transaction_barriers_total", "Calls of the explicit transaction barrier on this service.", "", ""),
 	FinalizationFailures: counter("finalization_failures_total", "Failed origin FINALIZE requests by cause.", "reason", "no_leader insufficient_watermark insufficient_healthy_participants stale_retry stale_state stale_execution unknown_command_outcome admission_occupied ready_publication_occupied pending_predecessor_unproven pending_capacity pending_frontier_changed pending_origin_occupied timeout other"),
 	AdmissionAttempts:    counter("admission_attempts_total", "Authenticated split-floor execution opens on this origin.", "", ""),
 	AdmissionRefusals: counter("admission_refusals_total", "Explicit busy outcomes chosen on the split-floor execution path.", "reason",
-		"no_leader runtime_pending revoke_drain reserve_readiness_changed reserve_domains_changed runtime_changed retention_hard retention_soft maintenance_authority origin_changed delivery_pending readiness_pending readiness_below_release readiness_above_release execution_domains_full revoked_pending_closure waiter_occupied admission_observation timeout other"),
+		"no_leader runtime_pending revoke_drain reserve_readiness_changed reserve_domains_changed runtime_changed retention_hard retention_soft maintenance_authority origin_changed delivery_pending readiness_pending readiness_below_release readiness_above_release execution_domains_full revoked_pending_closure waiter_occupied queue_full admission_timeout admission_observation timeout other"),
 	Unknown:                   counter("transaction_unknown_total", "Server-observed UNKNOWN and uncertain IPC delivery.", "stage", "reserve grant decision_authority decision_lookup decision_reply completion ipc_response other"),
 	Completion:                counter("transaction_completion_total", "Original ACK evidence and Unix IPC write outcomes on this origin.", "result", "evidence written write_failed"),
-	Stages:                    {"transaction_stage_duration_seconds", "Local intervals on observed execution and completion paths.", "stage", strings.Fields("admission admission_wait reserve grant execution decide decision_lookup ack_evidence ipc_response ordered_apply receipt release certification raft_submit wal_compaction retention raft_rpc transport_queue management_request recovery durable_authority observed_wal_flush grant_to_slot_exit decision_to_first_receipt decision_to_second_receipt second_receipt_to_release local_request forwarded_request " + BackendStages), true},
+	Stages:                    {"transaction_stage_duration_seconds", "Local intervals on observed execution and completion paths.", "stage", strings.Fields("admission admission_wait queue_wait domain_wait reserve_pending domain_hold release_to_closure domain_reuse reserve grant execution decide decision_lookup ack_evidence ipc_response ordered_apply receipt release certification raft_submit wal_compaction retention raft_rpc transport_queue management_request recovery durable_authority observed_wal_flush grant_to_slot_exit decision_to_first_receipt decision_to_second_receipt second_receipt_to_release local_request forwarded_request " + BackendStages), true},
 	Proposals:                 counter("raft_proposals_total", "Successfully submitted Raft service commands including forwarded commands and barriers.", "route", "local forwarded"),
 	ProposalFailures:          counter("raft_proposal_failures_total", "Errors returned by local command submission.", "", ""),
 	LeaderChanges:             counter("raft_leader_changes_total", "Locally observed changes to announced leader, including loss.", "", ""),
@@ -129,10 +139,11 @@ type snapshot struct {
 }
 
 type Recorder struct {
-	start time.Time
-	data  [len(families)][]instrument
-	local atomic.Pointer[snapshot]
-	disk  atomic.Pointer[snapshot]
+	queueDepth, queueCapacity atomic.Int64
+	start                     time.Time
+	data                      [len(families)][]instrument
+	local                     atomic.Pointer[snapshot]
+	disk                      atomic.Pointer[snapshot]
 }
 
 type contextKey struct{}
@@ -236,8 +247,18 @@ type Diagnostic struct {
 	Values        map[string]float64 `json:"values"`
 }
 
+func (r *Recorder) Queue(depth, capacity int) {
+	if r != nil {
+		r.queueCapacity.Store(int64(capacity))
+		r.queueDepth.Store(int64(depth))
+	}
+}
 func (r *Recorder) gauges(now time.Time) (Sample, []Observation) {
 	out := Sample{}
+	if limit := r.queueCapacity.Load(); limit > 0 {
+		out.Set("admission_queue_capacity", "Bound on local FIFO including its head.", float64(limit))
+		out.Set("admission_queue_depth", "Local admission entries including head.", float64(r.queueDepth.Load()))
+	}
 	out.Set("runtime_up", "MMDB service process serving this exporter.", 1)
 	out.Set("runtime_uptime_seconds", "Time since the exporter was enabled in this process.", now.Sub(r.start).Seconds())
 	observations := make([]Observation, 0, 2)
@@ -268,7 +289,7 @@ func (r *Recorder) Diagnostic() Diagnostic {
 	for key, value := range values {
 		result.Values[key] = value.value
 	}
-	for _, metric := range []Metric{BackendEvents, BackendErrors, BackendRefusals, BackendLoss, FinalizationFailures} {
+	for _, metric := range []Metric{BackendEvents, BackendErrors, BackendRefusals, BackendLoss, FinalizationFailures, QueueEvents, ReserveOne, ReserveTwo, DomainTransitions, AdmissionRefusals} {
 		for i, label := range families[metric].values {
 			result.Values["mmdb_"+families[metric].name+"."+label] = float64(r.data[metric][i].count.Load())
 		}

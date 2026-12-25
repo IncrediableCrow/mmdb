@@ -466,7 +466,15 @@ func (r *cluster) bindPostgresEpoch(m *memberRuntime) (remoteapply.Config, error
 		snapshot, err := m.store.Snapshot()
 		atomicAUTO = err == nil && gcs.IsAuthoritativeStateSnapshot(snapshot)
 	}
-	probe := &adapter.Probe{Logger: r.log, Metrics: r.metrics, Leader: r.leader, Origin: cfg.Origin, AtomicAUTO: atomicAUTO,
+	capacity, poll, configErr := adapter.AdmissionConfig(os.Getenv("MMDB_ADMISSION_QUEUE"), os.Getenv("MMDB_ADMISSION_MODE"))
+	if configErr != nil {
+		l.Close()
+		return remoteapply.Config{}, configErr
+	}
+	if !r.executionTrial || os.Getenv("MMDB_P123_PENDING") == "1" {
+		capacity = 0
+	}
+	probe := &adapter.Probe{AdmissionCapacity: capacity, AdmissionPoll: poll, Logger: r.log, Metrics: r.metrics, Leader: r.leader, Origin: cfg.Origin, AtomicAUTO: atomicAUTO,
 		ObserveAtomic:          func(phase string) { r.archiveProcessCut(m, phase) },
 		RetentionAdmissionHeld: func() bool { return m.retentionAdmissionHeld.Load() == retentionHardHold },
 		RetentionPreparing: func() bool {

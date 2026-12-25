@@ -158,16 +158,20 @@
       {
         "file": "src/postgres/extension/patches/0004-backend-events.patch",
         "sha256": "cd28f9ba8064cd10f23d9edf94bbb9ad4dc314b906f24caccd6a43d618aac9e9"
+      },
+      {
+        "file": "src/postgres/extension/patches/0005-execution-cancellation.patch",
+        "sha256": "96399183f1aa4c0560c13fb17bdaf863dbcd5d0c12de31311de9ae0490c8d8ac"
       }
     ],
     "extension_files": {
       "mmdb.c": "4fa95e9e630ead223cffd3b326954ef1d91719961a99dee693edaddbd0f2e028",
-      "transaction_adapter.h": "c04124867c8feac1f0ef08e8d0a364ba5e6e0384a34431d60523fe7bb8fe6395",
+      "transaction_adapter.h": "bc2ee5e7d20bfc8824113d4dcc35b67d31fbd4b3c1877935b8f87dd38a8248dd",
       "writeset_collector.h": "576ffcd9da881c30f9afbec32b31cfb1cd7b4324300d6ca36cf0eded56e9df22",
       "origin_commit.h": "9f3db44262e048e336aa36b57cf734b25737a69739233264dcbc0f865b7a74d5",
       "client_trial.h": "94ac74af320e166cef4264dee8c7031e20d394d21cc80f8f04de87d0e472b7f8",
       "transparent_trial.h": "b401da122b78ab239b686a74d8ff69bf496ec37b0bc705f6a028ff48af2fd824",
-      "execution_trial.h": "51f0fcb46ebaaebac06ec1580c735bf26f8a7cdf07547dcbabb0ee8d25cabfd9",
+      "execution_trial.h": "135e6c1298e8b8136080794c1af1e5bd6d3809b122288aaff79eddd76f452e1e",
       "mmdb--1.sql": "36dc917733c5accfe2e9ca3c5ffbd4cab8a8a83e35897cc6f0950c498c62c372",
       "mmdb.control": "67e2c153a5ca2e49495ea37fbd91dfa95e7f4d8d704e6b221630e209a7edd9d7"
     }

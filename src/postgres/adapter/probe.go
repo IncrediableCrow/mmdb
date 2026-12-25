@@ -22,6 +22,9 @@ import (
 const probeIntent = "mmdb-p5-read-only-probe-v1"
 
 type Probe struct {
+	AdmissionCapacity       int
+	AdmissionPoll           bool
+	queue                   admissionQueue
 	Metrics                 *observability.Recorder
 	Logger                  *slog.Logger
 	ObserveAtomic           func(string)
@@ -37,7 +40,7 @@ type Probe struct {
 	executionSessions       map[uint64]*executionBackend
 	executionClosures       [2]gcs.ExecutionToken
 	executionReserves       [2]executionReserve
-	executionReserveMu      [2]sync.Mutex
+	executionReserveState   [2]atomic.Uint32
 	executionAdmissionWaits atomic.Int32
 	mu                      sync.Mutex
 	active                  map[string]bool
@@ -73,7 +76,12 @@ func (p *Probe) ServeProbe(ctx context.Context, listener *net.UnixListener) erro
 	defer listener.Close()
 	stop := context.AfterFunc(ctx, func() { _ = listener.Close() })
 	defer stop()
-	slots := make(chan struct{}, 8)
+	capacity := 8
+	if p.AdmissionCapacity > 0 {
+		capacity += p.AdmissionCapacity
+		p.Metrics.Queue(0, p.AdmissionCapacity)
+	}
+	slots := make(chan struct{}, capacity)
 	for {
 		conn, err := listener.AcceptUnix()
 		if err != nil {

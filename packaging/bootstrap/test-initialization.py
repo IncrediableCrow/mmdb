@@ -86,6 +86,7 @@ def main():
     parser.add_argument("--ordinary-commits", type=int, default=0, help="Серия без fault injection на одном кластере")
     parser.add_argument("--closure-prewarm", type=int, default=59)
     parser.add_argument("--infrastructure-pki", choices=("p384", "rsa"))
+    parser.add_argument("--admission-cancel",action="store_true",help="Проверить statement_timeout при двух занятых доменах")
     args = parser.parse_args()
     if args.infrastructure_pki:
         assert args.native and args.existing_certs
@@ -556,6 +557,28 @@ def main():
                 ack_before = [counter(i,'mmdb_transaction_completion_total{result="written"}') for i in (1,2,3)]
             for i in (1,2,3):
                 ordinary(i, 100+i)
+            if args.admission_cancel:
+                wait_all()
+                holders = []
+                try:
+                    for key in (101,102):
+                        held = sp.Popen(sql_argv(1),stdin=sp.PIPE,stdout=sp.PIPE,text=True,bufsize=1)
+                        holders.append(held)
+                        held.stdin.write(f"BEGIN;\nUPDATE accounts SET amount=amount+1 WHERE id={key};\n")
+                        held.stdin.flush()
+                        assert [held.stdout.readline().strip(),held.stdout.readline().strip()]==["BEGIN","UPDATE 1"]
+                    argv = sql_argv(1)
+                    argv.insert(argv.index("env")+1,"PGOPTIONS=-c statement_timeout=650")
+                    result = sp.run(argv+["-v","VERBOSITY=verbose"],text=True,capture_output=True,
+                                    input="BEGIN;\nUPDATE accounts SET amount=amount+1 WHERE id=103;\nCOMMIT;\n",timeout=10)
+                    assert result.returncode and "57014" in result.stderr, result.stderr
+                finally:
+                    for held in holders:
+                        held.communicate("ROLLBACK;\n",timeout=10)
+                        assert held.returncode==0
+                wait_all()
+                assert admin(1,"status")["Global"]["RequiredWatermark"] == old+3
+                print("Admission statement_timeout before execution PASS",flush=True)
             if args.observability:
                 wait_all()
                 target = admin(1,"status")["Global"]["RequiredWatermark"]

@@ -126,3 +126,37 @@ func (t *slotTiming) observe(metrics *observability.Recorder, s *transactionStat
 		metrics.Observe("decision_to_second_receipt", t.second.Sub(t.decision))
 	}
 }
+
+// Учитываем только интервалы, обе границы которых применены здесь.
+// Не переносим локальные часы через установку snapshot.
+type domainTiming struct {
+	allocated, released, closed time.Time
+}
+
+func (d *domainTiming) observe(r *observability.Recorder, prior, slot executionSlot, release uint64) {
+	if prior == slot && release == 0 {
+		return
+	}
+	now := time.Now()
+	if slot.Number != prior.Number {
+		if slot.Number != 0 && !d.closed.IsZero() {
+			r.Observe("domain_reuse", now.Sub(d.closed))
+		}
+		*d = domainTiming{}
+		if slot.Number != 0 {
+			d.allocated = now
+		}
+	}
+	if release != 0 && slot.Number == release && prior.Closed == 0 {
+		d.released = now
+	}
+	if slot.Closed != 0 && prior.Closed == 0 {
+		if !d.allocated.IsZero() {
+			r.Observe("domain_hold", now.Sub(d.allocated))
+		}
+		if !d.released.IsZero() {
+			r.Observe("release_to_closure", now.Sub(d.released))
+		}
+		d.closed = now
+	}
+}

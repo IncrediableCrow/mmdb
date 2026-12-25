@@ -19,6 +19,8 @@ import (
 
 type loop struct {
 	snapshotIndex       uint64
+	admissionChanged    chan struct{}
+	admissionBefore     admissionSignal
 	finalizationChanged chan struct{}
 	membership          Membership
 	configHistory       []membershipEntry
@@ -126,6 +128,9 @@ func (l *loop) run(initial *machine, beforeApply func(context.Context)) {
 	}()
 	defer func() {
 		s.cancel()
+		if l.admissionChanged != nil {
+			close(l.admissionChanged)
+		}
 		if l.finalizationChanged != nil {
 			close(l.finalizationChanged)
 		}
@@ -453,6 +458,7 @@ func (l *loop) send(message *pb.Message) {
 func applyWorker(ctx context.Context, m *machine, before func(context.Context), jobs <-chan applyJob, completed chan<- appliedBatch, logger *slog.Logger) {
 	metrics := observability.FromContext(ctx)
 	var timing slotTiming
+	var domains [executionDomains]domainTiming
 	for {
 		select {
 		case <-ctx.Done():
@@ -463,6 +469,7 @@ func applyWorker(ctx context.Context, m *machine, before func(context.Context), 
 			result := appliedBatch{message: job.message}
 			if job.snapshot != nil {
 				timing = slotTiming{}
+				domains = [executionDomains]domainTiming{}
 				m = job.snapshot
 				result.snapshot = &machine{applied: m.applied, records: cloneRecords(m.records)}
 				result.responses = job.responses
@@ -501,8 +508,16 @@ func applyWorker(ctx context.Context, m *machine, before func(context.Context), 
 						metrics.Add(observability.ReadinessTransitions, label, 1)
 					}
 					timing.observe(metrics, m.transactions, priorGrant, priorRelease)
-					if slots := m.transactions.executionPermissions[m.identity.Member]; slots != priorSlots {
+					if slots := m.transactions.executionPermissions[m.identity.Member]; slots != priorSlots || priorRelease < m.transactions.floor {
+						var released uint64
+						if priorRelease < m.transactions.floor && !m.transactions.variantB {
+							row := m.transactions.records[priorActive]
+							if row.Released && row.Grant.Origin.Member == m.identity.Member {
+								released = row.SplitFloor.CaptureGrant
+							}
+						}
 						for i, slot := range slots {
+							domains[i].observe(metrics, priorSlots[i], slot, released)
 							if slot.Number != 0 && slot.Revoked == entry.GetIndex() && priorSlots[i].Revoked != slot.Revoked {
 								metrics.Add(observability.ExecutionRevocations, "", 1)
 							}
@@ -653,6 +668,7 @@ func (l *loop) finishApply(result appliedBatch) error {
 	l.applied, l.lastApply = result.index, result.duration
 	l.transactions = result.transactions
 	l.publishFinalizationChange(before, result.snapshot != nil)
+	l.publishAdmissionChange(result.snapshot != nil)
 
 	return nil
 }

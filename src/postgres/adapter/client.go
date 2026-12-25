@@ -323,6 +323,12 @@ func (p *Probe) awaitAdmissionFreshness(ctx context.Context, node *gcs.Service, 
 
 // adapterPeerClosed сверяет EOF, сохраняя непрочитанные байты START.
 func adapterPeerClosed(conn *net.UnixConn) bool {
+	return adapterPeerEnded(conn, false)
+}
+
+// До отправки EXEC_READY клиент может только отказаться от OPEN.
+// Любой преждевременный ввод прекращает выдачу ещё не переданного права.
+func adapterPeerEnded(conn *net.UnixConn, opening bool) bool {
 	raw, err := conn.SyscallConn()
 	if err != nil {
 		return true
@@ -331,7 +337,7 @@ func adapterPeerClosed(conn *net.UnixConn) bool {
 	err = raw.Control(func(fd uintptr) {
 		var scratch [1]byte
 		n, _, err := syscall.Recvfrom(int(fd), scratch[:], syscall.MSG_PEEK|syscall.MSG_DONTWAIT)
-		closed = err == nil && n == 0 || err != nil && err != syscall.EAGAIN && err != syscall.EINTR
+		closed = err == nil && (n == 0 || opening) || err != nil && err != syscall.EAGAIN && err != syscall.EINTR
 	})
 	return err != nil || closed
 }

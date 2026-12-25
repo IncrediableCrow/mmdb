@@ -98,6 +98,9 @@ func (p *Probe) DrainExecution(ctx context.Context, node *gcs.Service) {
 			if err := node.RevokeExecution(ctx, backend.token); err == nil {
 				err = unix.PidfdSendSignal(backend.pidfd, unix.SIGTERM, nil, 0)
 				backend.signaled = err == nil
+				if err == nil {
+					p.Metrics.Add(observability.DomainTransitions, "revoke", 1)
+				}
 				if p.Logger != nil {
 					p.Logger.Info("execution_revoke_delivery", "allocation", backend.token.Allocation, "error", err)
 				}
@@ -117,6 +120,7 @@ func (p *Probe) ResumeExecution() {
 }
 
 type executionReserve struct {
+	since      time.Time
 	token      gcs.ExecutionToken
 	previous   uint64
 	postmaster int64
@@ -126,8 +130,8 @@ type executionReserve struct {
 // результата. Ни один backend не получал EXEC_READY для этого intent.
 func (p *Probe) resolveExecutionReserves(ctx context.Context, node *gcs.Service) {
 	for i := range p.executionReserves {
-		mu := &p.executionReserveMu[i]
-		if !mu.TryLock() {
+		gate := &p.executionReserveState[i]
+		if !gate.CompareAndSwap(2, 3) {
 			continue
 		}
 		pending := p.executionReserves[i]
@@ -142,27 +146,69 @@ func (p *Probe) resolveExecutionReserves(ctx context.Context, node *gcs.Service)
 				p.executionReserves[i] = executionReserve{}
 			}
 		}
-		mu.Unlock()
+		if p.executionReserves[i].token.Domain == 0 {
+			p.Metrics.Observe("reserve_pending", time.Since(pending.since))
+			gate.Store(0)
+		} else {
+			gate.Store(2)
+		}
 	}
 }
 
+// Один владелец на домен. 0 — свободно, 1 — reserve, 2 — неизвестный
+// результат, 3 — exact resolve. Длительных ожиданий на mutex нет.
 func (p *Probe) reserveExecution(ctx context.Context, node *gcs.Service, token gcs.ExecutionToken, postmaster int64, split bool) (gcs.ExecutionToken, error) {
 	i := token.Domain - 1
-	mu := &p.executionReserveMu[i]
-	if !mu.TryLock() {
+	gate := &p.executionReserveState[i]
+	result := "local_busy"
+	defer func() {
+		if split {
+			p.Metrics.Add(observability.ReserveOne+observability.Metric(i), result, 1)
+			if p.Logger != nil && result != "reserved" {
+				p.Logger.Info("execution_reserve_refused", "member", token.Owner.Member, "domain", token.Domain, "result", result)
+			}
+		}
+	}()
+	// Не читаем intent, пока им владеет другой поток.
+	if state := gate.Load(); state != 0 || !gate.CompareAndSwap(0, 1) {
+		if state >= 2 {
+			result = "pending_unknown"
+		}
 		return gcs.ExecutionToken{}, foundation.Wrap("execution_occupied", "adapter.reserve", nil)
 	}
-	defer mu.Unlock()
-	if p.executionReserves[i].token.Domain != 0 {
-		return gcs.ExecutionToken{}, foundation.Wrap("execution_occupied", "adapter.reserve_pending", nil)
-	}
+	defer func() {
+		if p.executionReserves[i].token.Domain != 0 {
+			gate.Store(2)
+		} else {
+			gate.Store(0)
+		}
+	}()
 	previous, err := node.ExecutionDomainBoundary(ctx, token.Owner, token.Domain)
 	if err != nil {
+		result = "other"
+		if foundation.Classify(err) == "execution_occupied" {
+			result = "boundary_occupied"
+		}
 		return gcs.ExecutionToken{}, err
 	}
 	allocated, err := node.ReserveExecutionAt(ctx, token, previous, postmaster)
-	if split && foundation.Classify(err) == foundation.UnknownCommandOutcome {
-		p.executionReserves[i] = executionReserve{token, previous, postmaster}
+	result = "reserved"
+	if err != nil {
+		switch foundation.Classify(err) {
+		case foundation.UnknownCommandOutcome:
+			result = "unknown"
+			if split {
+				p.executionReserves[i] = executionReserve{time.Now(), token, previous, postmaster}
+			}
+		case "execution_occupied":
+			result = "agreed_occupied"
+		case "stale_producer", "stale_execution", "stale_generation":
+			result = "authority"
+		case "execution_unavailable":
+			result = "unavailable"
+		default:
+			result = "other"
+		}
 	}
 	return allocated, err
 }
@@ -262,7 +308,8 @@ func (p *Probe) serveExecution(ctx context.Context, conn *net.UnixConn, reader *
 		}
 		return
 	}
-	if split && !p.awaitExecutionAdmission(admit, conn, node, runtime) {
+	queued := split && p.AdmissionCapacity > 0
+	if split && !queued && !p.awaitExecutionAdmission(admit, conn, node, runtime) {
 		return
 	}
 
@@ -279,34 +326,46 @@ func (p *Probe) serveExecution(ctx context.Context, conn *net.UnixConn, reader *
 	if _, err := rand.Read(token.Intent[:]); err != nil {
 		return
 	}
-	for domain := uint8(1); domain <= 2; domain++ {
-		token.Domain = domain
-		started := time.Now()
-		allocated, err := p.reserveExecution(admit, node, token, postmaster, split)
-		if split && p.Metrics != nil {
-			p.Metrics.Observe("reserve", time.Since(started))
+	if queued {
+		var ok bool
+		token, ok = p.queuedReserve(admit, conn, node, token, postmaster)
+		if !ok {
+			return
 		}
-		if foundation.Classify(err) == "execution_occupied" {
-			continue
+		if p.blocked(conn, node, runtime, admit) {
+			p.rememberExecutionClosure(token)
+			return
 		}
-		if err != nil {
-			if split && foundation.Classify(err) == "execution_unavailable" {
-				p.executionRefusal(conn, "reserve_readiness_changed", err)
-			} else if split && p.Logger != nil {
-				p.Logger.Info("execution_ipc_failure", "backend_pid", adapterBackendPID(conn), "member", p.Origin.Member, "phase", "reserve", "error", err)
+	} else {
+		for domain := uint8(1); domain <= 2; domain++ {
+			token.Domain = domain
+			started := time.Now()
+			allocated, err := p.reserveExecution(admit, node, token, postmaster, split)
+			if split && p.Metrics != nil {
+				p.Metrics.Observe("reserve", time.Since(started))
+			}
+			if foundation.Classify(err) == "execution_occupied" {
+				continue
+			}
+			if err != nil {
+				if split && foundation.Classify(err) == "execution_unavailable" {
+					p.executionRefusal(conn, "reserve_readiness_changed", err)
+				} else if split && p.Logger != nil {
+					p.Logger.Info("execution_ipc_failure", "backend_pid", adapterBackendPID(conn), "member", p.Origin.Member, "phase", "reserve", "error", err)
+				}
+				return
+			}
+			token = allocated
+			break
+		}
+		if token.Allocation == 0 {
+			if split {
+				p.executionRefusal(conn, "reserve_domains_changed", nil)
+			} else {
+				fmt.Fprintln(conn, "P9/1 EXEC_BUSY")
 			}
 			return
 		}
-		token = allocated
-		break
-	}
-	if token.Allocation == 0 {
-		if split {
-			p.executionRefusal(conn, "reserve_domains_changed", nil)
-		} else {
-			fmt.Fprintln(conn, "P9/1 EXEC_BUSY")
-		}
-		return
 	}
 	scope := gcs.TransactionScope{Database: fields[2], Principal: fields[3]}
 	captureID := gcs.ExecutionCaptureID(p.OriginTrialCluster, scope, token)
@@ -321,6 +380,10 @@ func (p *Probe) serveExecution(ctx context.Context, conn *net.UnixConn, reader *
 					"allocation", token.Allocation, "cleanup_queued", true, "error", err)
 			}
 		}
+		return
+	}
+	if queued && p.blocked(conn, node, runtime, admit) {
+		p.rememberExecutionClosure(token)
 		return
 	}
 	p.observeP123Reuse(admit, node, token)
@@ -339,10 +402,14 @@ func (p *Probe) serveExecution(ctx context.Context, conn *net.UnixConn, reader *
 	if split {
 		identity = " " + string(captureID)
 	}
-	if _, err := fmt.Fprintf(conn, "P9/1 EXEC_READY %d %d %d %d %d %s %d%s\n", token.Domain, token.Allocation,
+	if n, err := fmt.Fprintf(conn, "P9/1 EXEC_READY %d %d %d %d %d %s %d%s\n", token.Domain, token.Allocation,
 		token.Runtime, token.Owner.Member, token.Owner.Epoch, token.Owner.Generation, floor, identity); err != nil {
+		if queued && n == 0 {
+			p.rememberExecutionClosure(token)
+		}
 		return
 	}
+	p.Metrics.Add(observability.DomainTransitions, "permission_sent", 1)
 	if p.Logger != nil {
 		p.Logger.Info("execution_permission_issued", "member", token.Owner.Member, "domain", token.Domain,
 			"allocation", token.Allocation, "runtime", token.Runtime, "floor", floor, "pidfd_available", backend.pidfd >= 0)
@@ -356,14 +423,24 @@ func (p *Probe) serveExecution(ctx context.Context, conn *net.UnixConn, reader *
 	_ = conn.SetDeadline(time.Time{})
 	var live gcs.TransactionOutcome
 	var xid uint64
+	firstFrame := true
 	for {
 		data, err := reader.ReadSlice('\n')
 		if err != nil {
 			// Закрытый socket не доказывает освобождения PostgreSQL locks.
 			return
 		}
+		// Только первый ответ на этом отдельном trusted IPC. Backend
+		// прерван внутри OPEN до разбора EXEC_READY и входа в executor.
+		// EOF или неполный frame не означают отказ от права.
+		if firstFrame && split && string(data) == "DECLINE_OPEN\n" {
+			p.noteExecutionClosure(ctx, token)
+			return
+		}
+		firstFrame = false
 		line := strings.Fields(string(data))
 		if split && len(line) == 4 && line[0] == "P7/1" && line[1] == "DECIDE" && live.ID != "" && xid == 0 {
+			p.Metrics.Add(observability.DomainTransitions, "decision_pending", 1)
 			xid = p.originDecision(ctx, conn, string(captureID), scope.Database, live, data, true, nil, backend.reads...)
 			continue
 		}
@@ -442,6 +519,7 @@ func (p *Probe) serveExecution(ctx context.Context, conn *net.UnixConn, reader *
 		}
 		switch line[0] {
 		case "FINALIZE":
+			p.Metrics.Add(observability.DomainTransitions, "finalize", 1)
 			if !split || live.ID != "" || uint32(value) < 3 || len(backend.reads) == 0 {
 				return
 			}
@@ -484,6 +562,7 @@ func (p *Probe) serveExecution(ctx context.Context, conn *net.UnixConn, reader *
 				fmt.Fprintf(conn, "P9/1 FINALIZED %d %d\n", live.Grant.Index, live.RequiredWatermark)
 			}
 		case "READ", "READ_CUT", "READ_KEY":
+			p.Metrics.Add(observability.DomainTransitions, "sql_observed", 1)
 			node = p.Leader()
 			if node == nil {
 				fmt.Fprintln(conn, "P9/1 EXEC_STALE")
@@ -554,6 +633,7 @@ func (p *Probe) rememberExecutionClosure(token gcs.ExecutionToken) {
 
 // noteExecutionClosure принимает свидетельство от того же backend после locks.
 func (p *Probe) noteExecutionClosure(ctx context.Context, token gcs.ExecutionToken) {
+	p.Metrics.Add(observability.DomainTransitions, "post_lock", 1)
 	p.rememberExecutionClosure(token)
 	closeCtx, done := context.WithTimeout(ctx, 2500*time.Millisecond)
 	defer done()
@@ -617,7 +697,7 @@ func (p *Probe) awaitExecutionFinalization(ctx context.Context, conn *net.UnixCo
 
 func (p *Probe) finalizeWithRetry(ctx context.Context, conn *net.UnixConn, node *gcs.Service,
 	scope gcs.TransactionScope, token gcs.ExecutionToken, xid uint64, refusals map[foundation.Kind]int) (gcs.TransactionOutcome, error) {
-	out, err := node.FinalizeExecution(ctx, scope, token, xid)
+	out, err := p.observedFinalize(ctx, conn, node, scope, token, xid)
 	if code := foundation.Classify(err); refusals != nil && code != "" {
 		refusals[code]++
 	}
@@ -645,7 +725,7 @@ func (p *Probe) finalizeWithRetry(ctx context.Context, conn *net.UnixConn, node 
 		if state.Finalizer != 0 || state.ReadyPublication {
 			continue
 		}
-		out, err = node.FinalizeExecution(ctx, scope, token, xid)
+		out, err = p.observedFinalize(ctx, conn, node, scope, token, xid)
 		if code := foundation.Classify(err); refusals != nil && code != "" {
 			refusals[code]++
 		}
@@ -692,7 +772,7 @@ func (p *Probe) waitFinalizationChange(ctx context.Context, conn *net.UnixConn, 
 			continue
 		}
 		checks++
-		out, err := node.FinalizeExecution(ctx, scope, token, xid)
+		out, err := p.observedFinalize(ctx, conn, node, scope, token, xid)
 		code := foundation.Classify(err)
 		if refusals != nil && code != "" {
 			refusals[code]++
@@ -809,4 +889,15 @@ func (p *Probe) awaitExecutionAdmission(ctx context.Context, conn *net.UnixConn,
 		case <-timer.C:
 		}
 	}
+}
+
+// Локальная трасса вызова. Порядок прихода не заменяет порядок apply.
+func (p *Probe) observedFinalize(ctx context.Context, conn *net.UnixConn, node *gcs.Service, scope gcs.TransactionScope, token gcs.ExecutionToken, xid uint64) (gcs.TransactionOutcome, error) {
+	if os.Getenv("MMDB_BACKEND_TRACE") != "1" || p.Logger == nil {
+		return node.FinalizeExecution(ctx, scope, token, xid)
+	}
+	start := time.Now()
+	out, err := node.FinalizeExecution(ctx, scope, token, xid)
+	p.Logger.Info("execution_finalize_probe", "member", token.Owner.Member, "allocation", token.Allocation, "backend_pid", adapterBackendPID(conn), "elapsed_us", time.Since(start).Microseconds(), "grant", out.Grant.Index, "result", foundation.Classify(err))
+	return out, err
 }

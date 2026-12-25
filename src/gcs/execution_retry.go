@@ -418,6 +418,8 @@ func (s *Service) ExecutionTrialEnabled() bool {
 // ExecutionAdmissionState описывает локально применённое состояние.
 // Reserve и Execute повторно проверяют полномочия в согласованном переходе.
 type ExecutionAdmissionState struct {
+	changed                   <-chan struct{}
+	Occupied                  [executionDomains]bool
 	Floor, ReadyFloor         uint64
 	Active, Revoked, Reserved int
 	Finalizer                 protocol.MemberID
@@ -426,6 +428,30 @@ type ExecutionAdmissionState struct {
 }
 
 func (s *Service) ExecutionAdmission(ctx context.Context, owner Origin, runtime uint64) (ExecutionAdmissionState, error) {
+	return s.localAdmission(ctx, owner, runtime, false)
+}
+
+// WatchAdmission подписывает только голову локальной очереди. Наблюдение
+// и канал относятся к одной применённой позиции цикла GCS.
+func (s *Service) WatchAdmission(ctx context.Context, owner Origin, runtime uint64) (ExecutionAdmissionState, <-chan struct{}, error) {
+	state, err := s.localAdmission(ctx, owner, runtime, true)
+	return state, state.changed, err
+}
+
+type admissionSignal struct {
+	slots                     [executionDomains]executionSlot
+	floor, watermark, runtime uint64
+	epoch                     protocol.MembershipEpoch
+	ready, blocked, drain     bool
+}
+
+func (l *loop) admissionSignal() admissionSignal {
+	t := l.transactions
+	i := l.service.config.Member
+	r := t.readiness[i]
+	return admissionSignal{t.executionPermissions[i], t.floor, r.Watermark, t.atomicRetries[i].Runtime, l.membership.Epoch, r.Ready, t.deliveryBlocks(i), t.executionMaintenance() || t.draining(i)}
+}
+func (s *Service) localAdmission(ctx context.Context, owner Origin, runtime uint64, watch bool) (ExecutionAdmissionState, error) {
 	return call(s, ctx, false, func(l *loop) (ExecutionAdmissionState, error) {
 		t := l.transactions
 		ready := t.readiness[owner.Member]
@@ -433,10 +459,18 @@ func (s *Service) ExecutionAdmission(ctx context.Context, owner Origin, runtime 
 		id := l.membership.identity(s.config.Identity)
 		out := ExecutionAdmissionState{Floor: t.floor, ReadyFloor: ready.Watermark,
 			Finalizer: t.records[t.active].Grant.Origin.Member, ReadyPublication: t.readyPublicationActive(id, l.applied)}
-		for _, slot := range t.executionPermissions[owner.Member] {
+		if watch && owner.Member == s.config.Member {
+			if l.admissionChanged == nil {
+				l.admissionChanged = make(chan struct{})
+				l.admissionBefore = l.admissionSignal()
+			}
+			out.changed = l.admissionChanged
+		}
+		for i, slot := range t.executionPermissions[owner.Member] {
 			if slot.Number == 0 || slot.Closed != 0 {
 				continue
 			}
+			out.Occupied[i] = true
 			out.Active++
 			if slot.Revoked != 0 {
 				out.Revoked++
@@ -469,4 +503,11 @@ func (s *Service) ExecutionAdmission(ctx context.Context, owner Origin, runtime 
 		}
 		return out, nil
 	})
+}
+
+func (l *loop) publishAdmissionChange(restored bool) {
+	if l.admissionChanged != nil && (restored || l.admissionBefore != l.admissionSignal()) {
+		close(l.admissionChanged)
+		l.admissionChanged = nil
+	}
 }
