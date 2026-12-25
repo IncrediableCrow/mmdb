@@ -797,3 +797,47 @@ versioned prefix находятся `prometheus.yml`, `alerts.yml` и `grafana.j
 | RecoveryStalled | Recovery без видимого replay 10 мин | Сверьте фазу, donor и transfer, включая продолжительный S1. |
 | UnresolvedClosure | Отозванное allocation остаётся открытым 3 мин | Получите authoritative `mmdbctl recovery status --json`. |
 | DiskSpaceLow | Свободно менее 10 GiB 5 мин | Сверьте allocated bytes архива, WAL и временных поколений. |
+
+### Диагностика попыток PostgreSQL
+
+При включённом exporter в распределённом режиме backend публикует короткие
+неблокирующие сообщения через локальный Unix datagram в закрытом каталоге IPC.
+Для подробного разбора на время диагностики задайте процессу службы переменную
+`MMDB_BACKEND_TRACE=1` при плановом запуске. Без неё runtime журналирует из
+новых событий только ошибки. Ограничивайте срок хранения журнала и доступ к нему.
+Идентификаторы событий не попадают в Prometheus. Для связи записей
+`backend_boundary` используйте узел, Postmaster, BackendStart, PID и Attempt.
+После выдачи разрешения добавляются Runtime, Allocation и Domain, затем XID,
+Grant, Predecessor и Position. До получения доказательства эти поля могут быть
+нулевыми. При UNKNOWN проверьте решение по идентификатору транзакции из журнала
+runtime. Не отправляйте SQL повторно на основании ошибки соединения.
+
+* `mmdb_backend_events_total` считает полученные границы. begin относится к
+  frontend, включая команды одной транзакции. ack означает проверку ответа
+  локального adapter. Получение COMMIT приложением проверяется на клиенте.
+* `mmdb_backend_errors_total` группирует видимые log hook ошибки по SQLSTATE.
+  `mmdb_backend_refusals_total` разбивает 57P03 по проверке. Для admission_ipc
+  сопоставьте PID с execution_admission_refused, для finalization смотрите
+  `mmdb_finalization_failures_total`. guard_missing означает отсутствие исходного
+  guard, guard_lost — потерю при перепроверке, guard_ahead — продвижение за cut.
+* `mmdb_transaction_stage_duration_seconds` содержит локальные интервалы.
+  origin_wal_window от pre-WAL до COMMIT callback включает работу PostgreSQL
+  вокруг записи и синхронизации WAL. Отдельная длительность fsync неизвестна.
+  Интервалы adapter и backend пересекаются.
+* `mmdbctl diagnostics --json` возвращает также локальные счётчики backend
+  с суффиксами через точку. `mmdbctl metrics` выдаёт полную экспозицию.
+  BackendTelemetryLoss сообщает о неполноте данных при росте счётчика потерь
+  за 5 минут в течение минуты. Проверьте нагрузку runtime и очередь IPC.
+  Счётчик является нижней границей, поскольку последнюю потерю backend может
+  не успеть сообщить. Нулевое значение не гарантирует доставку всех событий.
+
+На одном voter сравнивайте интервалы grant_to_slot_exit (до смены активного
+слота), decision_to_first_receipt, decision_to_second_receipt и
+second_receipt_to_release. Они измеряются при локальном применении для
+основного профиля, включая replay. Первые две отметки receipt считают
+заполненные записи, применимость для RELEASE проверяет сам протокол.
+local_request и forwarded_request группируют ожидание результата по роли
+при входе, включая ошибки. Фактические предложения считайте отдельно через
+`mmdb_raft_proposals_total`. `mmdb_transaction_barriers_total` считает вызовы
+транзакционного барьера, `mmdb_applied_readiness_transitions_total` — смену
+соответствия локальной записи READY текущей позиции RELEASE.

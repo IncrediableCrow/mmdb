@@ -76,3 +76,8 @@ groups:
         for: 5m
         annotations:
           summary: На файловой системе состояния осталось меньше 10 GiB
+      - alert: BackendTelemetryLoss
+        expr: sum by (instance) (increase(mmdb_backend_event_losses_total[5m])) > 0
+        for: 1m
+        annotations:
+          summary: Диагностика backend неполна. Проверьте очередь локального IPC и нагрузку сборщика
