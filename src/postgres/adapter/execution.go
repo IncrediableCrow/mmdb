@@ -599,6 +599,14 @@ func (p *Probe) serveExecution(ctx context.Context, conn *net.UnixConn, reader *
 				continue
 			}
 			if _, err := fmt.Fprintf(conn, "P9/1 EXEC_READ %d %d\n", evidence.Runtime, evidence.Floor); err != nil {
+				// Отмена READ может опередить запись ответа. Ошибка записи
+				// не исключает уже отправленный post-lock frame.
+				if deadline, ok := read.Deadline(); ok && live.ID == "" && xid == 0 && readAbortAfterFailedReply(conn, reader, deadline, token.Allocation) {
+					if p.Logger != nil {
+						p.Logger.Info("execution_abort_after_failed_read_reply", "member", token.Owner.Member, "allocation", token.Allocation)
+					}
+					p.noteExecutionClosure(ctx, token)
+				}
 				return
 			}
 		case "AFTER_ABORT":
@@ -900,4 +908,14 @@ func (p *Probe) observedFinalize(ctx context.Context, conn *net.UnixConn, node *
 	out, err := node.FinalizeExecution(ctx, scope, token, xid)
 	p.Logger.Info("execution_finalize_probe", "member", token.Owner.Member, "allocation", token.Allocation, "backend_pid", adapterBackendPID(conn), "elapsed_us", time.Since(start).Microseconds(), "grant", out.Grant.Index, "result", foundation.Classify(err))
 	return out, err
+}
+
+// Единственный допустимый вход после ошибки записи до FINALIZE.
+// Ограничиваем чтение исходным deadline READ, не принимаем EOF за closure.
+func readAbortAfterFailedReply(conn *net.UnixConn, reader *bufio.Reader, deadline time.Time, allocation uint64) bool {
+	if allocation == 0 || conn.SetReadDeadline(deadline) != nil {
+		return false
+	}
+	frame, err := reader.ReadSlice('\n')
+	return err == nil && string(frame) == fmt.Sprintf("AFTER_ABORT %d\n", allocation)
 }

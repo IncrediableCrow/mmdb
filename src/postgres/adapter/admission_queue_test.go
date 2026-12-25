@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"bufio"
 	"context"
 	"net"
 	"path/filepath"
@@ -204,5 +205,41 @@ func BenchmarkAdmissionCapacity(b *testing.B) {
 			}
 			b.ReportMetric(float64(rejected)/float64(b.N), "rejected/burst")
 		})
+	}
+}
+
+func TestAbortAfterFailedReadReply(t *testing.T) {
+	for _, tc := range []struct {
+		frame string
+		want  bool
+	}{
+		{"AFTER_ABORT 952\n", true}, {"AFTER_ABORT 951\n", false}, {"AFTER_ABORT 952", false},
+		{"", false}, {"READ 0\nAFTER_ABORT 952\n", false}, {"DECLINE_OPEN\n", false},
+	} {
+		l, err := net.ListenUnix("unix", &net.UnixAddr{Name: filepath.Join(t.TempDir(), "a"), Net: "unix"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		peer, err := net.DialUnix("unix", nil, l.Addr().(*net.UnixAddr))
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn, err := l.AcceptUnix()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = peer.Write([]byte(tc.frame)); err != nil {
+			t.Fatal(err)
+		}
+		peer.Close()
+		if _, err = conn.Write([]byte("P9/1 EXEC_READ 832 8\n")); err == nil {
+			t.Fatal("ожидалась ошибка записи")
+		}
+		got := readAbortAfterFailedReply(conn, bufio.NewReader(conn), time.Now().Add(time.Second), 952)
+		conn.Close()
+		l.Close()
+		if got != tc.want {
+			t.Fatalf("frame=%q got=%t", tc.frame, got)
+		}
 	}
 }
