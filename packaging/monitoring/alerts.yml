@@ -1,0 +1,78 @@
+groups:
+  - name: mmdb
+    rules:
+      - alert: QuorumLost
+        expr: mmdb_cluster_quorum == 0
+        for: 30s
+        annotations:
+          summary: Недавняя проверка не подтвердила кворум
+      - alert: NodeUnavailable
+        expr: up{job="mmdb"} == 0
+        for: 1m
+        annotations:
+          summary: Prometheus не получает данные экспортёра
+      - alert: NodeNotReady
+        expr: mmdb_node_ready == 0 or mmdb_postgres_up == 0
+        for: 2m
+        annotations:
+          summary: Узел не готов по доступному наблюдению
+      - alert: ReplicationLag
+        expr: mmdb_replication_lag_positions > 8
+        for: 2m
+        annotations:
+          summary: PostgreSQL prefix отстаёт от локального RELEASE
+      - alert: FrequentLeaderChanges
+        expr: increase(mmdb_raft_leader_changes_total[5m]) > 5
+        for: 2m
+        annotations:
+          summary: Наблюдаются частые изменения или потери лидера
+      - alert: HighAdmissionRefusalRate
+        expr: sum without (reason) (rate(mmdb_admission_refusals_total[5m])) / clamp_min(rate(mmdb_admission_attempts_total[5m]), 1e-9) > 0.1
+        for: 5m
+        annotations:
+          summary: Высокая доля явных отказов admission
+      - alert: HighUnknownRate
+        expr: sum without (stage) (increase(mmdb_transaction_unknown_total[5m])) > 5
+        for: 2m
+        annotations:
+          summary: Сервер часто наблюдает неопределённые исходы
+      - alert: HighCertificationAbortRate
+        expr: rate(mmdb_certification_attempts_total{result="conflict"}[5m]) > 1
+        for: 5m
+        annotations:
+          summary: Частые конфликты certification
+      - alert: HighCommitLatency
+        expr: histogram_quantile(0.95, rate(mmdb_transaction_stage_duration_seconds_bucket{stage="ack_evidence"}[5m])) > 2
+        for: 5m
+        annotations:
+          summary: Долгая проверка original ACK evidence
+      - alert: TransportQueueSaturation
+        expr: mmdb_transport_queue_depth / (mmdb_transport_queue_capacity > 0) > 0.8 or increase(mmdb_transport_queue_overflow_total[2m]) > 0
+        for: 1m
+        annotations:
+          summary: Очереди Raft заполнены или отклоняли кадры
+      - alert: RetentionBlocked
+        expr: mmdb_retention_gate == 2 and changes(mmdb_archive_through[5m]) == 0
+        for: 5m
+        annotations:
+          summary: Hard hold без наблюдаемого продвижения архива
+      - alert: RegistrationCapacityLow
+        expr: mmdb_registration_slots_used / (mmdb_registration_slots_capacity > 0) > 0.75
+        for: 2m
+        annotations:
+          summary: Мало свободных registration slots
+      - alert: RecoveryStalled
+        expr: mmdb_recovery_active == 1 and increase(mmdb_recovery_replayed_positions_total[5m]) == 0
+        for: 10m
+        annotations:
+          summary: Локальная recovery активна без наблюдаемого replay
+      - alert: UnresolvedClosure
+        expr: mmdb_revoked_unclosed_allocations > 0
+        for: 3m
+        annotations:
+          summary: Отозванное execution allocation ожидает closure
+      - alert: DiskSpaceLow
+        expr: mmdb_storage_available_bytes < 10737418240
+        for: 5m
+        annotations:
+          summary: На файловой системе состояния осталось меньше 10 GiB

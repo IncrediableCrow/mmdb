@@ -15,6 +15,7 @@ import (
 	"mmdb/protocol"
 	"mmdb/src/foundation"
 	"mmdb/src/gcs"
+	"mmdb/src/observability"
 	"mmdb/src/postgres/adapter"
 	"mmdb/src/postgres/recovery"
 	"mmdb/src/postgres/remoteapply"
@@ -221,7 +222,18 @@ func (r *cluster) advance(ctx context.Context, m *memberRuntime) {
 		return
 	}
 	m.freshness.Store(nil)
+	recoveryStarted := time.Now()
 	status, err := m.controller.RecoverBaseline(ctx, r.ctx)
+	r.metrics.Observe("recovery", time.Since(recoveryStarted))
+	if status.Replayed > 0 {
+		r.metrics.Add(observability.RecoveryPositions, "", uint64(status.Replayed))
+	}
+	if err == nil {
+		r.metrics.Add(observability.RecoveryOperations, "ok", 1)
+	} else {
+		r.metrics.Add(observability.RecoveryOperations, "error", 1)
+	}
+
 	m.last = status
 	if m.probe.Client.ExecutionTrial && err != nil {
 		r.log.Info("execution_rejoin_pending", "member", m.spec.ID, "phase", status.Phase,
@@ -296,7 +308,14 @@ func (r *cluster) complete(ctx context.Context, m *memberRuntime, leader *gcs.Se
 		return
 	}
 	defer w.Close()
+	applyStarted := time.Now()
 	result, err := w.Apply(ctx, out.ID)
+	r.metrics.Observe("ordered_apply", time.Since(applyStarted))
+	if err == nil {
+		r.metrics.Add(observability.OrderedApply, "ok", 1)
+	} else {
+		r.metrics.Add(observability.OrderedApply, "error", 1)
+	}
 	if err != nil {
 		var pg *pq.Error
 		if errors.As(err, &pg) && pg.Code == "55P03" && out.Decision == gcs.Commit {
@@ -323,11 +342,14 @@ func (r *cluster) complete(ctx context.Context, m *memberRuntime, leader *gcs.Se
 			return
 		}
 		runtime = leader.OperationalRuntime(m.probe.Origin)
+		receiptStarted := time.Now()
 		proof, committed, err := w.PublishReceipt(ctx, out.ID)
+		r.metrics.Observe("receipt", time.Since(receiptStarted))
 		if err != nil {
 			m.last.LastError = err.Error()
 			return
 		}
+		r.metrics.Add(observability.DurableReceipts, "", 1)
 		receiptResult = committed
 		if optimize && runtime != 0 && leader.OperationalRuntime(m.probe.Origin) == runtime {
 			*memo = completionReceipt{service: leader, runtime: runtime, postmaster: m.start, proof: proof.Receipt}
@@ -366,7 +388,9 @@ func (r *cluster) releaseCompletion(ctx context.Context, m *memberRuntime, leade
 			}
 		}
 	}
+	releaseStarted := time.Now()
 	done, err := w.ReleaseAfterReceipt(ctx, out.ID, receiptResult)
+	r.metrics.Observe("release", time.Since(releaseStarted))
 	if err != nil {
 		m.last.LastError = err.Error()
 		return

@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"mmdb/protocol"
+	"mmdb/src/observability"
 	"mmdb/src/postgres/writeset"
 )
 
@@ -335,7 +336,7 @@ func (s *transactionState) transition(id Identity, index uint64, q TransactionRe
 }
 
 func (s *transactionState) transitionDecision(id Identity, index uint64, q TransactionRequest, historical, replay bool) (TransactionOutcome, string, bool) {
-	return s.transitionResolved(id, index, q, historical, replay, nil)
+	return s.transitionResolved(id, index, q, historical, replay, nil, nil)
 }
 
 func (s *transactionState) resolveTransaction(id protocol.TransactionID) (transactionRecord, bool, error) {
@@ -382,7 +383,7 @@ func (s *transactionState) admissionRejection(id Identity, origin Origin) string
 	return ""
 }
 
-func (s *transactionState) transitionResolved(id Identity, index uint64, q TransactionRequest, historical, replay bool, archived *transactionRecord) (TransactionOutcome, string, bool) {
+func (s *transactionState) transitionResolved(id Identity, index uint64, q TransactionRequest, historical, replay bool, archived *transactionRecord, metrics *observability.Recorder) (TransactionOutcome, string, bool) {
 	limit, budget := transactionLimits(id)
 	reject := func(code string) (TransactionOutcome, string, bool) { return TransactionOutcome{}, code, false }
 	if checkpointOperation(q.Operation) {
@@ -594,7 +595,7 @@ func (s *transactionState) transitionResolved(id Identity, index uint64, q Trans
 				if historical {
 					return reject("invalid_certification_evidence")
 				}
-				switch code := s.certifySplitFloor(id, r, q); code {
+				switch code := s.certifySplitFloorObserved(id, r, q, metrics); code {
 				case "":
 					r.CertificationIntent = certificationIntent(q)
 				case "certification_conflict":

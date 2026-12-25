@@ -116,6 +116,7 @@ func (r *cluster) serviceHealth(ctx context.Context, authoritative bool) HealthR
 		}
 		report.Members = append(report.Members, item)
 	}
+	r.recordAuthority(report)
 	return report
 }
 

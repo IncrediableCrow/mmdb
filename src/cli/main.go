@@ -20,6 +20,12 @@ import (
 func main() {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
+		case "metrics", "diagnostics":
+			if err := monitoring(os.Args[1], os.Args[2:], os.Stdout); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			return
 		case "operate":
 			path := "/etc/mmdb/mmdb.conf"
 			if len(os.Args) == 3 {

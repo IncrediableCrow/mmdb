@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"mmdb/src/gcs"
+	"mmdb/src/observability"
 	"mmdb/src/postgres/remoteapply"
 	"mmdb/src/postgres/writeset"
 )
@@ -77,6 +78,7 @@ func (p *Probe) originDecision(parent context.Context, conn *net.UnixConn, key, 
 			_, _ = node.Transact(proposal, gcs.CommandID("p7-origin-"+key), decision)
 		}
 	}
+	p.Metrics.Observe("decide", time.Since(start))
 	proposalMicros := time.Since(start).Microseconds()
 	cancel()
 	var lookupMicros int64
@@ -95,6 +97,7 @@ func (p *Probe) originDecision(parent context.Context, conn *net.UnixConn, key, 
 			return 0
 		}
 		d, err = node.ReadApplyDecision(lookup, p.OriginTrialCluster, database, p.Origin, live.ID)
+		p.Metrics.Observe("decision_lookup", time.Since(start))
 		if err != nil {
 			p.traceClientReply(conn, "decision_lookup", key, live, err)
 			if abandon != nil {
@@ -142,6 +145,7 @@ func (p *Probe) originDecision(parent context.Context, conn *net.UnixConn, key, 
 			"proposal_us", proposalMicros, "lookup_us", lookupMicros)
 	}
 	if p.dropPendingReply(parent, node, live, d, reads) {
+		p.Metrics.Add(observability.Unknown, "decision_reply", 1)
 		_ = conn.Close()
 		return 0
 	}

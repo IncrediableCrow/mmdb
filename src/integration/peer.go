@@ -24,6 +24,7 @@ import (
 	"mmdb/protocol"
 	"mmdb/src/foundation"
 	"mmdb/src/gcs"
+	"mmdb/src/observability"
 	"mmdb/src/postgres/recovery"
 )
 
@@ -344,6 +345,7 @@ func (p *peerNetwork) TrySend(ctx context.Context, target gcs.Peer, message *pb.
 	case queue <- peerFrame{message: message, queued: time.Now()}:
 		return nil
 	default:
+		p.r.metrics.Add(observability.TransportOverflow, "", 1)
 		p.r.log.Debug("raft_transport_drop", "peer", target.Member, "type", kind.String(), "reason", "queue_full",
 			"queued", len(queue), "in_flight", link.inFlight.Load())
 		return errors.New("очередь peer заполнена")
@@ -467,6 +469,7 @@ func (p *peerNetwork) sendLoop(id protocol.MemberID, link *peerLink, queue <-cha
 				ctx, cancel := context.WithTimeout(link.ctx, timeout)
 				start := time.Now()
 				active = link.inFlight.Add(1)
+				p.r.metrics.Add(observability.TransportBytes, "sent", uint64(len(raw)))
 				res, requestErr := p.request(ctx, link, "/v1/raft", raw)
 				switch {
 				case requestErr == nil:
@@ -484,7 +487,16 @@ func (p *peerNetwork) sendLoop(id protocol.MemberID, link *peerLink, queue <-cha
 				cancel()
 				link.inFlight.Add(-1)
 				duration = time.Since(start)
+				p.r.metrics.Observe("raft_rpc", duration)
+				outcome := "raft_error"
+				if ok {
+					outcome = "raft_ok"
+				} else if reason == "deadline" {
+					outcome = "raft_timeout"
+				}
+				p.r.metrics.Add(observability.TransportRPC, outcome, 1)
 			}
+			p.r.metrics.Observe("transport_queue", residence)
 			if ok {
 				reason = "delivered"
 			}
@@ -551,6 +563,7 @@ func (p *peerNetwork) receiveRaft(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, gcs.MaxSnapshotBytes+1024))
+	p.r.metrics.Add(observability.TransportBytes, "received", uint64(len(raw)))
 	var message pb.Message
 	if err != nil || proto.Unmarshal(raw, &message) != nil ||
 		(message.GetType() != pb.MsgSnap && len(raw) > gcs.MaxMessageBytes) {
@@ -812,10 +825,28 @@ func (p *peerNetwork) fetchCheckpoint(ctx context.Context, m *memberRuntime, spe
 			rejected = err
 			continue
 		}
+		if res.ContentLength >= 0 {
+			p.r.metrics.Add(observability.RecoveryBytes, "", uint64(res.ContentLength))
+		}
 		return id, int(res.ContentLength), nil
 	}
 	if rejected != nil {
 		return "", 0, rejected
 	}
 	return "", 0, foundation.Wrap(foundation.TemporaryUnavailable, "нет подтверждённого донора с полным S1 checkpoint", ctx.Err())
+}
+
+func (p *peerNetwork) transportObservation() (depth, capacity, active int) {
+	for _, id := range p.peerIDs() {
+		link := p.link(id)
+		if link == nil || link.ctx.Err() != nil {
+			continue
+		}
+		for _, q := range []chan peerFrame{link.normal, link.replication, link.forward, link.heartbeat, link.snapshots} {
+			depth += len(q)
+			capacity += cap(q)
+		}
+		active += int(link.inFlight.Load())
+	}
+	return
 }

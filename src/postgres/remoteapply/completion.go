@@ -14,6 +14,7 @@ import (
 	"mmdb/protocol"
 	"mmdb/src/foundation"
 	"mmdb/src/gcs"
+	"mmdb/src/observability"
 )
 
 var traceDurability = os.Getenv("MMDB_TEST_P12_TRACE") == "1"
@@ -40,8 +41,36 @@ type DurableEvidence struct {
 	GuardRecovering               bool
 }
 
-func (w *Worker) withDurableEvidence(ctx context.Context, id protocol.TransactionID, allowRecovery bool, use func(DurableEvidence, gcs.RecoveryDecision) error) error {
+type ACKProgress struct {
+	stage        uint8
+	Position     uint64
+	ReceiptCount int
+	Released     bool
+}
+
+const (
+	ackBackendComplete uint8 = iota
+	ackReadinessGuard
+	ackAgreedCommit
+	ackStrictRelease
+	ackLocalXID
+	ackWALObserved
+)
+
+func (p ACKProgress) Stage() string {
+	return [...]string{"backend_complete", "readiness_guard", "agreed_commit", "strict_release", "local_xid_verified", "observed_wal_flushed"}[p.stage]
+}
+
+// advance сохраняет последнее доказанное продвижение при повторных опросах.
+func (p *ACKProgress) advance(stage uint8) {
+	if p != nil {
+		p.stage = max(p.stage, stage)
+	}
+}
+
+func (w *Worker) withDurableEvidence(ctx context.Context, id protocol.TransactionID, allowRecovery bool, progress *ACKProgress, use func(DurableEvidence, gcs.RecoveryDecision) error) error {
 	started := time.Now()
+	metrics := observability.FromContext(ctx)
 	if w.cfg.QualifiedServerSHA256 == "" {
 		return fail(NotReady, "completion.qualification", nil)
 	}
@@ -53,6 +82,7 @@ func (w *Worker) withDurableEvidence(ctx context.Context, id protocol.Transactio
 		return err
 	}
 	defer guard.Close()
+	progress.advance(ackReadinessGuard)
 	if readiness.recovering && !allowRecovery {
 		return fail(NotReady, "completion.recovery", nil)
 	}
@@ -65,12 +95,23 @@ func (w *Worker) withDurableEvidence(ctx context.Context, id protocol.Transactio
 	if traceDurability {
 		phaseStart = time.Now()
 	}
+	lookup := time.Now()
 	d, err := read(ctx, w.cfg.Cluster, w.cfg.Database, w.cfg.Origin, id)
+	metrics.Observe("durable_authority", time.Since(lookup))
 	if err != nil {
 		return err
 	}
 	if d.Outcome.Decision != gcs.Commit {
 		return fail(NotReady, "completion.decision", nil)
+	}
+	if progress != nil {
+		progress.advance(ackAgreedCommit)
+		progress.Position = d.Outcome.Sequence
+		progress.ReceiptCount = d.Outcome.ReceiptCount
+		progress.Released = d.Outcome.Released
+		if d.Outcome.ConsensusACKReady() {
+			progress.advance(ackStrictRelease)
+		}
 	}
 	if !allowRecovery && !d.Outcome.ConsensusACKReady() {
 		return nil
@@ -132,10 +173,15 @@ func (w *Worker) withDurableEvidence(ctx context.Context, id protocol.Transactio
 		phases.XID = now.Sub(phaseStart)
 		phaseStart = now
 	}
+	progress.advance(ackLocalXID)
 	var flush string
-	if err = tx.QueryRowContext(ctx, "SELECT mmdb_apply.flush_observed_wal($1)::text", w.cfg.QualifiedServerSHA256).Scan(&flush); err != nil {
+	flushStarted := time.Now()
+	err = tx.QueryRowContext(ctx, "SELECT mmdb_apply.flush_observed_wal($1)::text", w.cfg.QualifiedServerSHA256).Scan(&flush)
+	metrics.Observe("observed_wal_flush", time.Since(flushStarted))
+	if err != nil {
 		return classifySQL(err)
 	}
+	progress.advance(ackWALObserved)
 	if traceDurability {
 		now := time.Now()
 		phases.ObservedWAL = now.Sub(phaseStart)
@@ -187,7 +233,7 @@ func (w *Worker) completionProposal(ctx context.Context) (context.Context, conte
 // PublishReceipt получает актуальное локальное доказательство, предлагает его
 // GCS. Сверка отдельным barrier нужна, если exact committed ответ потерян.
 func (w *Worker) PublishReceipt(ctx context.Context, id protocol.TransactionID) (evidence DurableEvidence, out gcs.TransactionOutcome, err error) {
-	err = w.withDurableEvidence(ctx, id, true, func(local DurableEvidence, d gcs.RecoveryDecision) error {
+	err = w.withDurableEvidence(ctx, id, true, nil, func(local DurableEvidence, d gcs.RecoveryDecision) error {
 		evidence = local
 		proposal, cancel := w.completionProposal(ctx)
 		q := gcs.TransactionRequest{
@@ -278,8 +324,12 @@ func (w *Worker) release(ctx context.Context, outcome gcs.TransactionOutcome) (g
 // ACKEligible проверяет исходный XID и согласованный RELEASE. Этот внутренний
 // результат не отправляет клиентский ответ и не заменяет проверку principal P9.
 func (w *Worker) ACKEligible(ctx context.Context, id protocol.TransactionID) (bool, error) {
+	return w.ACKEligibleObserved(ctx, id, nil)
+}
+
+func (w *Worker) ACKEligibleObserved(ctx context.Context, id protocol.TransactionID, progress *ACKProgress) (bool, error) {
 	eligible := false
-	err := w.withDurableEvidence(ctx, id, false, func(local DurableEvidence, d gcs.RecoveryDecision) error {
+	err := w.withDurableEvidence(ctx, id, false, progress, func(local DurableEvidence, d gcs.RecoveryDecision) error {
 		// Одно согласованное чтение является точкой проверки текущего
 		// origin. Guard удерживается до проверки неизменяемого RELEASE,
 		// исходного XID, marker и локального WAL flush.

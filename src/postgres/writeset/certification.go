@@ -38,7 +38,14 @@ type ReleasedPosition struct {
 // Certify проверяет bounded suffix. До вызова требуется доказать полноту reads
 // через backend evidence, право execution и владение finalization slot.
 // Cut каждой зависимости проверяется отдельно, включая отрицательные чтения.
+type ConflictClass string
+
 func Certify(candidate []byte, digest [32]byte, original Binding, floor uint64, reads []ReadDependency, suffix []ReleasedPosition) error {
+	return CertifyObserved(candidate, digest, original, floor, reads, suffix, nil)
+}
+
+// CertifyObserved сообщает первый найденный конфликт после проверки всего suffix.
+func CertifyObserved(candidate []byte, digest [32]byte, original Binding, floor uint64, reads []ReadDependency, suffix []ReleasedPosition, observed *ConflictClass) error {
 	if original.Floor > floor || floor-original.Floor > MaxCertificationPositions ||
 		uint64(len(suffix)) != floor-original.Floor || len(reads) > MaxReadDependencies {
 		return ErrCertificationEvidence
@@ -70,7 +77,7 @@ func Certify(candidate []byte, digest [32]byte, original Binding, floor uint64, 
 			writes = append(writes, dependency)
 		}
 	}
-	conflict := false
+	var conflict ConflictClass
 	for i, entry := range suffix {
 		if entry.Sequence != original.Floor+uint64(i)+1 {
 			return ErrCertificationEvidence
@@ -89,30 +96,40 @@ func Certify(candidate []byte, digest [32]byte, original Binding, floor uint64, 
 			return fmt.Errorf("%w: position %d: %v", ErrCertificationEvidence, entry.Sequence, err)
 		}
 		for _, op := range previous.Operations {
-			if intersects(entry.Sequence, op, reads) || intersects(entry.Sequence, op, writes) {
-				conflict = true
+			if matched, relation := intersects(entry.Sequence, op, reads); matched {
+				if conflict == "" {
+					conflict = "exact_read"
+					if relation {
+						conflict = "relation_read"
+					}
+				}
+			} else if matched, _ := intersects(entry.Sequence, op, writes); matched && conflict == "" {
+				conflict = "write_write"
 			}
 		}
 	}
-	if conflict {
+	if conflict != "" {
+		if observed != nil {
+			*observed = conflict
+		}
 		return ErrCertificationConflict
 	}
 	return nil
 }
 
-func intersects(sequence uint64, op Operation, dependencies []ReadDependency) bool {
+func intersects(sequence uint64, op Operation, dependencies []ReadDependency) (matched, relation bool) {
 	for _, dep := range dependencies {
 		if dep.Relation != op.Relation || dep.Cut >= sequence {
 			continue
 		}
 		if dep.WholeRelation {
-			return true
+			return true, true
 		}
 		for _, row := range [2]*Row{op.Old, op.New} {
 			if row != nil && dep.ID == row.ID && (op.Relation == 1 || dep.Shard == row.Shard) {
-				return true
+				return true, false
 			}
 		}
 	}
-	return false
+	return false, false
 }

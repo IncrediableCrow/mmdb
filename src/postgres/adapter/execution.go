@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -16,6 +17,8 @@ import (
 
 	"mmdb/src/foundation"
 	"mmdb/src/gcs"
+	"mmdb/src/observability"
+	"mmdb/src/postgres/remoteapply"
 	"mmdb/src/postgres/writeset"
 )
 
@@ -233,6 +236,16 @@ func (p *Probe) serveExecution(ctx context.Context, conn *net.UnixConn, reader *
 	} else if len(fields) != 4 {
 		return
 	}
+	var observedAdmission time.Time
+	if split && p.Metrics != nil {
+		observedAdmission = time.Now()
+		p.Metrics.Add(observability.AdmissionAttempts, "", 1)
+		defer func() {
+			if !observedAdmission.IsZero() {
+				p.Metrics.Observe("admission", time.Since(observedAdmission))
+			}
+		}()
+	}
 	admit, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 	defer cancel()
 	node := p.Leader()
@@ -268,7 +281,11 @@ func (p *Probe) serveExecution(ctx context.Context, conn *net.UnixConn, reader *
 	}
 	for domain := uint8(1); domain <= 2; domain++ {
 		token.Domain = domain
+		started := time.Now()
 		allocated, err := p.reserveExecution(admit, node, token, postmaster, split)
+		if split && p.Metrics != nil {
+			p.Metrics.Observe("reserve", time.Since(started))
+		}
 		if foundation.Classify(err) == "execution_occupied" {
 			continue
 		}
@@ -331,6 +348,11 @@ func (p *Probe) serveExecution(ctx context.Context, conn *net.UnixConn, reader *
 			"allocation", token.Allocation, "runtime", token.Runtime, "floor", floor, "pidfd_available", backend.pidfd >= 0)
 	}
 	cancel()
+	if !observedAdmission.IsZero() {
+		p.Metrics.Observe("admission", time.Since(observedAdmission))
+		observedAdmission = time.Time{}
+	}
+	executionStarted := time.Now()
 	_ = conn.SetDeadline(time.Time{})
 	var live gcs.TransactionOutcome
 	var xid uint64
@@ -348,22 +370,44 @@ func (p *Probe) serveExecution(ctx context.Context, conn *net.UnixConn, reader *
 		if split && xid != 0 && string(data) == fmt.Sprintf("P9/1 COMPLETE %s %d\n", live.ID, xid) {
 			started := time.Now()
 			ack, done := context.WithTimeout(ctx, 4500*time.Millisecond)
-			confirmed := p.clientACK(ack, live.ID)
+			var progress remoteapply.ACKProgress
+			confirmed := p.clientACK(ack, live.ID, &progress)
 			waitError := ack.Err()
+			p.Metrics.Observe("ack_evidence", time.Since(started))
 			done()
 			_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
+			replyStarted := time.Now()
 			if !confirmed {
+				p.Metrics.Add(observability.Unknown, "completion", 1)
 				_, replyError := fmt.Fprintln(conn, "P9/1 UNKNOWN")
 				if p.Logger != nil {
-					p.Logger.Info("split_floor_completion_unconfirmed", "allocation", token.Allocation, "transaction", live.ID, "xid", xid, "elapsed_us", time.Since(started).Microseconds(), "wait_error", waitError, "reply_error", replyError)
+					details := []any{"allocation", token.Allocation, "transaction", live.ID, "xid", xid,
+						"elapsed_us", time.Since(started).Microseconds(), "member", p.Origin.Member, "epoch", p.Origin.Epoch,
+						"runtime", token.Runtime, "backend_pid", adapterBackendPID(conn), "grant_index", live.Grant.Index,
+						"last_confirmed_stage", progress.Stage(), "wait_error", waitError, "reply_error", replyError}
+					if progress.Position != 0 {
+						details = append(details, "decision_position", progress.Position, "receipts", progress.ReceiptCount, "released", progress.Released)
+					}
+					p.Logger.Info("split_floor_completion_unconfirmed", details...)
 				}
-			} else if _, err := fmt.Fprintf(conn, "P9/1 ACK %s %d\n", live.ID, xid); p.Logger != nil {
+			} else {
+				p.Metrics.Add(observability.Completion, "evidence", 1)
+				_, err := fmt.Fprintf(conn, "P9/1 ACK %s %d\n", live.ID, xid)
 				if err == nil {
-					p.Logger.Info("split_floor_ack", "allocation", token.Allocation, "transaction", live.ID, "xid", xid)
+					p.Metrics.Add(observability.Completion, "written", 1)
 				} else {
-					p.Logger.Info("split_floor_ack_delivery_failed", "allocation", token.Allocation, "transaction", live.ID, "xid", xid, "error", err)
+					p.Metrics.Add(observability.Completion, "write_failed", 1)
+					p.Metrics.Add(observability.Unknown, "ipc_response", 1)
+				}
+				if p.Logger != nil {
+					if err == nil {
+						p.Logger.Info("split_floor_ack", "allocation", token.Allocation, "transaction", live.ID, "xid", xid)
+					} else {
+						p.Logger.Info("split_floor_ack_delivery_failed", "allocation", token.Allocation, "transaction", live.ID, "xid", xid, "error", err)
+					}
 				}
 			}
+			p.Metrics.Observe("ipc_response", time.Since(replyStarted))
 			// COMPLETE доказывает освобождение локальных locks. Даже при
 			// UNKNOWN сохраняем свидетельство, а RSM дождётся RELEASE.
 			p.noteExecutionClosure(ctx, token)
@@ -402,11 +446,13 @@ func (p *Probe) serveExecution(ctx context.Context, conn *net.UnixConn, reader *
 				return
 			}
 			started := time.Now()
+			p.Metrics.Observe("execution", started.Sub(executionStarted))
 			request, done := context.WithTimeout(ctx, 2500*time.Millisecond)
 			leader := p.Leader()
 			if leader != nil {
 				live, err = p.awaitExecutionFinalization(request, conn, leader, scope, token, value)
 			}
+			p.Metrics.Observe("grant", time.Since(started))
 			done()
 			if leader == nil || err != nil || live.ID != captureID || live.SplitFloor.Execution != token ||
 				live.SplitFloor.FullTransactionID != value || live.MaterialFloor() != floor {
@@ -670,6 +716,15 @@ func retryableFinalization(code foundation.Kind) bool {
 }
 
 func (p *Probe) executionRefusal(conn *net.UnixConn, reason string, err error) {
+	if p.Metrics != nil {
+		metricReason := reason
+		if strings.HasSuffix(reason, "_waiter_occupied") {
+			metricReason = "waiter_occupied"
+		} else if reason == "" && errors.Is(err, context.DeadlineExceeded) {
+			metricReason = "timeout"
+		}
+		p.Metrics.Add(observability.AdmissionRefusals, metricReason, 1)
+	}
 	if p.Logger != nil {
 		p.Logger.Info("execution_admission_refused", "member", p.Origin.Member, "reason", reason, "error", err)
 	}
@@ -686,6 +741,7 @@ func (p *Probe) awaitExecutionAdmission(ctx context.Context, conn *net.UnixConn,
 	waiting := false
 	defer func() {
 		if waiting {
+			p.Metrics.Observe("admission_wait", time.Since(started))
 			p.executionAdmissionWaits.Add(-1)
 			if p.Logger != nil {
 				p.Logger.Info("execution_admission_wait", "member", p.Origin.Member,
@@ -737,6 +793,7 @@ func (p *Probe) awaitExecutionAdmission(ctx context.Context, conn *net.UnixConn,
 				return false
 			}
 			waiting, first = true, reason
+			p.Metrics.Add(observability.AdmissionWaitReasons, reason, 1)
 		}
 		timer := time.NewTimer(25 * time.Millisecond)
 		select {

@@ -27,6 +27,7 @@ import (
 
 	"mmdb/protocol"
 	"mmdb/src/gcs"
+	"mmdb/src/observability"
 )
 
 const managementLimit = 64 << 10
@@ -309,6 +310,11 @@ func managementError(conn net.Conn) {
 
 func serveManagementConnection(ctx context.Context, d InitializationDefaults, path string, raw net.Conn) {
 	defer raw.Close()
+	metrics := observability.FromContext(ctx)
+	if metrics != nil {
+		start := time.Now()
+		defer func() { metrics.Observe("management_request", time.Since(start)) }()
+	}
 	_ = raw.SetDeadline(time.Now().Add(10 * time.Second))
 	config, err := managementTLS(d)
 	if err != nil {
@@ -316,6 +322,7 @@ func serveManagementConnection(ctx context.Context, d InitializationDefaults, pa
 	}
 	conn := tls.Server(raw, config)
 	if err = conn.HandshakeContext(ctx); err != nil {
+		metrics.Add(observability.TransportRPC, "management_rejected", 1)
 		return
 	}
 	reader := bufio.NewReaderSize(conn, managementLimit+1)
@@ -332,10 +339,12 @@ func serveManagementConnection(ctx context.Context, d InitializationDefaults, pa
 		return
 	}
 	if err = managementAuthorize(ctx, d, config.Certificates[0].Leaf, conn.ConnectionState().PeerCertificates[0], req); err != nil {
+		metrics.Add(observability.TransportRPC, "management_rejected", 1)
 		response, _ := json.Marshal(map[string]string{"error": err.Error()})
 		_, _ = conn.Write(append(response, '\n'))
 		return
 	}
+	metrics.Add(observability.TransportRPC, "management_authorized", 1)
 	var operation struct{ Action string }
 	if !req.Lock && json.Unmarshal(req.Request, &operation) == nil && operation.Action == "observe" {
 		_, _ = io.WriteString(conn, "{\"result\":{\"process_running\":true,\"authoritative\":false}}\n")

@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"mmdb/src/observability"
+	"time"
 
 	"mmdb/protocol"
 	"mmdb/src/foundation"
@@ -68,7 +70,27 @@ func (o TransactionOutcome) ValidSplitFloor() bool {
 		(b.CaptureGrant == 0 || b.CaptureGrant == b.Execution.Allocation) && b.Execution.Allocation < o.Grant.Index && b.Execution.Intent != ([32]byte{})
 }
 
-func (s *transactionState) certifySplitFloor(id Identity, r transactionRecord, q TransactionRequest) string {
+func (s *transactionState) certifySplitFloorObserved(id Identity, r transactionRecord, q TransactionRequest, metrics *observability.Recorder) string {
+	if metrics == nil {
+		return s.certifySplitFloor(id, r, q, metrics)
+	}
+	start := time.Now()
+	code := s.certifySplitFloor(id, r, q, metrics)
+	metrics.Observe("certification", time.Since(start))
+	result := "invalid"
+	switch code {
+	case "":
+		result = "pass"
+	case "stale_execution":
+		result = "stale"
+	case "certification_conflict":
+		result = "conflict"
+	}
+	metrics.Add(observability.Certification, result, 1)
+	return code
+}
+
+func (s *transactionState) certifySplitFloor(id Identity, r transactionRecord, q TransactionRequest, metrics *observability.Recorder) string {
 	b := r.SplitFloor
 	slot, ok := s.liveExecution(id, b.Execution)
 	if !ok || slot.Floor != b.ExecutionFloor {
@@ -105,8 +127,19 @@ func (s *transactionState) certifySplitFloor(id Identity, r transactionRecord, q
 		}
 	}
 	r.FullTransactionID = q.FullTransactionID
-	err := writeset.Certify(q.Material, q.Fingerprint, r.materialBinding(), frontier, q.ReadDependencies, suffix)
+	var conflict writeset.ConflictClass
+	if metrics != nil {
+		for _, dep := range q.ReadDependencies {
+			shape := "exact_key"
+			if dep.WholeRelation {
+				shape = "relation"
+			}
+			metrics.Add(observability.CertificationDependencies, shape, 1)
+		}
+	}
+	err := writeset.CertifyObserved(q.Material, q.Fingerprint, r.materialBinding(), frontier, q.ReadDependencies, suffix, &conflict)
 	if errors.Is(err, writeset.ErrCertificationConflict) {
+		metrics.Add(observability.CertificationConflicts, string(conflict), 1)
 		return "certification_conflict"
 	}
 	if err != nil {

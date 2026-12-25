@@ -24,6 +24,7 @@ import (
 	"mmdb/src/foundation"
 	"mmdb/src/gcs"
 	"mmdb/src/gcs/storage"
+	"mmdb/src/observability"
 	"mmdb/src/postgres/adapter"
 	"mmdb/src/postgres/recovery"
 	"mmdb/src/postgres/remoteapply"
@@ -64,20 +65,22 @@ type memberRuntime struct {
 }
 
 type cluster struct {
-	managed            bool
-	failure            atomic.Pointer[error]
-	executionTrial     bool
-	exactReadAuthority bool
-	runtimeIncarnation string
-	c                  Config
-	init               installation
-	ctx                context.Context
-	stop               context.CancelFunc
-	members            []*memberRuntime
-	network            chan packet
-	peer               *peerNetwork
-	wg                 sync.WaitGroup
-	log                *slog.Logger
+	metrics              *observability.Recorder
+	authorityObservation atomic.Pointer[authoritySample]
+	managed              bool
+	failure              atomic.Pointer[error]
+	executionTrial       bool
+	exactReadAuthority   bool
+	runtimeIncarnation   string
+	c                    Config
+	init                 installation
+	ctx                  context.Context
+	stop                 context.CancelFunc
+	members              []*memberRuntime
+	network              chan packet
+	peer                 *peerNetwork
+	wg                   sync.WaitGroup
+	log                  *slog.Logger
 }
 
 func (r *cluster) TrySend(ctx context.Context, target gcs.Peer, m *pb.Message) error {
@@ -463,7 +466,7 @@ func (r *cluster) bindPostgresEpoch(m *memberRuntime) (remoteapply.Config, error
 		snapshot, err := m.store.Snapshot()
 		atomicAUTO = err == nil && gcs.IsAuthoritativeStateSnapshot(snapshot)
 	}
-	probe := &adapter.Probe{Logger: r.log, Leader: r.leader, Origin: cfg.Origin, AtomicAUTO: atomicAUTO,
+	probe := &adapter.Probe{Logger: r.log, Metrics: r.metrics, Leader: r.leader, Origin: cfg.Origin, AtomicAUTO: atomicAUTO,
 		ObserveAtomic:          func(phase string) { r.archiveProcessCut(m, phase) },
 		RetentionAdmissionHeld: func() bool { return m.retentionAdmissionHeld.Load() == retentionHardHold },
 		RetentionPreparing: func() bool {
@@ -568,7 +571,7 @@ func Run(ctx context.Context, c Config) (result error) {
 	ctx, stop := context.WithCancel(ctx)
 	level := slog.LevelInfo
 	_ = level.UnmarshalText([]byte(c.LogLevel))
-	r := &cluster{managed: managed, executionTrial: execution, exactReadAuthority: stamp.Patch.ABI == 5, runtimeIncarnation: rand.Text(), ctx: ctx, stop: stop, c: c, init: installed, network: make(chan packet, 512), log: slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: level}))}
+	r := &cluster{metrics: observability.FromContext(ctx), managed: managed, executionTrial: execution, exactReadAuthority: stamp.Patch.ABI == 5, runtimeIncarnation: rand.Text(), ctx: ctx, stop: stop, c: c, init: installed, network: make(chan packet, 512), log: slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: level}))}
 	for _, spec := range c.peers() {
 		r.members = append(r.members, &memberRuntime{spec: spec})
 	}
@@ -605,6 +608,13 @@ func Run(ctx context.Context, c Config) (result error) {
 			m.mu.Unlock()
 		}
 	}()
+	if r.metrics != nil && c.Node != nil {
+		local := r.member(c.Node.Member)
+		if local != nil {
+			r.wg.Go(func() { r.monitor(local) })
+			r.wg.Go(func() { r.monitorStorage(local) })
+		}
+	}
 	for _, m := range r.members {
 		if c.Node != nil && m.spec.ID != c.Node.Member {
 			continue

@@ -16,11 +16,13 @@ import (
 
 	"mmdb/protocol"
 	"mmdb/src/gcs"
+	"mmdb/src/observability"
 )
 
 const probeIntent = "mmdb-p5-read-only-probe-v1"
 
 type Probe struct {
+	Metrics                 *observability.Recorder
 	Logger                  *slog.Logger
 	ObserveAtomic           func(string)
 	RetentionAdmissionHeld  func() bool

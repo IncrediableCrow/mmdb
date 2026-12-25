@@ -1,0 +1,296 @@
+// Package observability содержит локальные недолговечные измерения.
+package observability
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"maps"
+	"slices"
+	"sort"
+	"strings"
+	"sync/atomic"
+	"time"
+)
+
+type family struct {
+	name, help, label string
+	values            []string
+	histogram         bool
+}
+
+type Metric uint8
+
+const (
+	AdmissionAttempts Metric = iota
+	AdmissionRefusals
+	Unknown
+	Completion
+	Stages
+	Proposals
+	ProposalFailures
+	LeaderChanges
+	Elections
+	AppliedDecisions
+	Releases
+	OrderedApply
+	Compactions
+	TransportFrames
+	TransportDrops
+	Certification
+	RetentionCycles
+	CertificationDependencies
+	CertificationConflicts
+	DurableReceipts
+	ExecutionRevocations
+	ManagedRecovery
+	TransportRPC
+	TransportBytes
+	TransportOverflow
+	RecoveryOperations
+	RecoveryBytes
+	RecoveryPositions
+	AdmissionWaitReasons
+	GoHeapAllocationBytes
+	GoHeapAllocationObjects
+)
+
+func counter(name, help, label, values string) family {
+	return family{name, help, label, strings.Fields(values), false}
+}
+
+var families = [...]family{
+	AdmissionAttempts: counter("admission_attempts_total", "Authenticated split-floor execution opens on this origin.", "", ""),
+	AdmissionRefusals: counter("admission_refusals_total", "Explicit busy replies on the split-floor execution path.", "reason",
+		"no_leader runtime_pending revoke_drain reserve_readiness_changed reserve_domains_changed runtime_changed retention_hard retention_soft maintenance delivery_pending readiness_pending readiness_below_release readiness_above_release execution_domains_full revoked_pending_closure waiter_occupied admission_observation timeout other"),
+	Unknown:                   counter("transaction_unknown_total", "Server-observed UNKNOWN or dropped decision reply.", "stage", "reserve grant decision_authority decision_lookup decision_reply completion ipc_response other"),
+	Completion:                counter("transaction_completion_total", "Original ACK evidence and Unix IPC write outcomes on this origin.", "result", "evidence written write_failed"),
+	Stages:                    {"transaction_stage_duration_seconds", "Local intervals on observed execution and completion paths.", "stage", strings.Fields("admission admission_wait reserve grant execution decide decision_lookup ack_evidence ipc_response ordered_apply receipt release certification raft_submit wal_compaction retention raft_rpc transport_queue management_request recovery durable_authority observed_wal_flush"), true},
+	Proposals:                 counter("raft_proposals_total", "Successful calls to Raft Propose including forwarded commands and barriers.", "route", "local forwarded"),
+	ProposalFailures:          counter("raft_proposal_failures_total", "Errors returned by local command submission.", "", ""),
+	LeaderChanges:             counter("raft_leader_changes_total", "Locally observed changes to announced leader, including loss.", "", ""),
+	Elections:                 counter("raft_elections_total", "Local transitions into candidate, excluding pre-vote.", "", ""),
+	AppliedDecisions:          counter("transaction_decisions_total", "Decisions newly applied locally. Aggregate one voter only.", "decision", "commit abort certification_abort other"),
+	Releases:                  counter("release_total", "Positions advanced by locally applied RELEASE, excluding snapshot install.", "", ""),
+	OrderedApply:              counter("ordered_apply_total", "Local ordered apply calls by result.", "result", "ok error"),
+	Compactions:               counter("gcs_wal_compactions_total", "Local automatic WAL compaction calls by result.", "result", "ok error"),
+	TransportFrames:           counter("transport_frames_total", "Outgoing Raft frames offered to the transport.", "type", "heartbeat heartbeat_response append empty_append append_response proposal snapshot other"),
+	TransportDrops:            counter("transport_queue_drops_total", "Outgoing Raft frames rejected by transport.", "", ""),
+	Certification:             counter("certification_attempts_total", "Local apply certification calls by result.", "result", "pass conflict invalid stale"),
+	RetentionCycles:           counter("retention_cycles_total", "Locally applied changes advancing the active archive boundary.", "", ""),
+	CertificationDependencies: counter("certification_dependencies_total", "Locally checked dependencies by captured shape.", "type", "relation exact_key"),
+	CertificationConflicts:    counter("certification_aborts_total", "Certification conflicts by first proven dependency class.", "reason", "relation_read exact_read write_write"),
+	DurableReceipts:           counter("durable_receipt_publications_total", "Locally confirmed receipt publication calls, including idempotent confirmations.", "", ""),
+	ExecutionRevocations:      counter("execution_revocations_total", "Newly applied revocations for the local voter.", "", ""),
+	ManagedRecovery:           counter("managed_recovery_total", "Newly applied managed restart-close reservations.", "", ""),
+	TransportRPC:              counter("transport_rpc_total", "Outbound Raft HTTP calls and inbound management requests by result.", "result", "raft_ok raft_error raft_timeout management_authorized management_rejected"),
+	TransportBytes:            counter("transport_payload_bytes_total", "Raft protobuf payload bytes offered for HTTP transmission.", "direction", "sent received"),
+	TransportOverflow:         counter("transport_queue_overflow_total", "Raft outgoing frames refused because a queue was full.", "", ""),
+	RecoveryOperations:        counter("recovery_operations_total", "Local bounded baseline recovery calls by result.", "result", "ok error"),
+	RecoveryBytes:             counter("recovery_transfer_bytes_total", "Bytes of successfully imported S1 checkpoints.", "", ""),
+	RecoveryPositions:         counter("recovery_replayed_positions_total", "Positions replayed by local baseline recovery calls.", "", ""),
+	AdmissionWaitReasons:      counter("admission_waits_total", "Origin admission waits by the initial observed blocker.", "reason", "retention_soft delivery_pending readiness_pending readiness_below_release readiness_above_release execution_domains_full revoked_pending_closure other"),
+	GoHeapAllocationBytes:     counter("go_heap_allocated_bytes_total", "Cumulative Go heap allocations in bytes since process start.", "", ""),
+	GoHeapAllocationObjects:   counter("go_heap_allocated_objects_total", "Cumulative Go heap allocations in objects since process start.", "", ""),
+}
+
+var buckets = [...]float64{.0001, .0005, .001, .0025, .005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10, 30}
+
+type instrument struct {
+	count atomic.Uint64
+	sum   atomic.Uint64
+	bins  [len(buckets)]atomic.Uint64
+}
+
+type gauge struct {
+	help  string
+	value float64
+}
+
+type snapshot struct {
+	at     time.Time
+	values Sample
+}
+
+type Recorder struct {
+	start time.Time
+	data  [len(families)][]instrument
+	local atomic.Pointer[snapshot]
+	disk  atomic.Pointer[snapshot]
+}
+
+type contextKey struct{}
+
+func WithRecorder(ctx context.Context, r *Recorder) context.Context {
+	return context.WithValue(ctx, contextKey{}, r)
+}
+
+func FromContext(ctx context.Context) *Recorder {
+	r, _ := ctx.Value(contextKey{}).(*Recorder)
+	return r
+}
+
+func New() *Recorder {
+	r := &Recorder{start: time.Now()}
+	for i, f := range families {
+		r.data[i] = make([]instrument, max(1, len(f.values)))
+	}
+	return r
+}
+
+func (r *Recorder) instrument(m Metric, label string) *instrument {
+	if r == nil {
+		return nil
+	}
+	f := families[m]
+	idx := 0
+	if len(f.values) != 0 {
+		idx = slices.Index(f.values, label)
+		if idx < 0 {
+			idx = slices.Index(f.values, "other")
+			if idx < 0 {
+				return nil
+			}
+		}
+	}
+	return &r.data[m][idx]
+}
+
+func (r *Recorder) Add(m Metric, label string, n uint64) {
+	if value := r.instrument(m, label); value != nil {
+		value.count.Add(n)
+	}
+}
+
+func (r *Recorder) Observe(stage string, elapsed time.Duration) {
+	if value := r.instrument(Stages, stage); value != nil {
+		bin := sort.SearchFloat64s(buckets[:], elapsed.Seconds())
+		value.sum.Add(uint64(max(0, elapsed)))
+		if bin == len(buckets) {
+			value.count.Add(1)
+		} else {
+			value.bins[bin].Add(1)
+		}
+	}
+}
+
+// UpdateGoHeap получает встроенные монотонные счётчики процесса.
+func (r *Recorder) UpdateGoHeap(bytes, objects uint64) {
+	r.data[GoHeapAllocationBytes][0].count.Store(bytes)
+	r.data[GoHeapAllocationObjects][0].count.Store(objects)
+}
+
+// Sample принадлежит одному фоновому сборщику до публикации.
+type Sample map[string]gauge
+
+func (s Sample) Set(name, help string, value float64) {
+	s["mmdb_"+name] = gauge{help, value}
+}
+
+func (s Sample) Bool(name, help string, value bool) {
+	n := 0.
+	if value {
+		n = 1
+	}
+	s.Set(name, help, n)
+}
+
+func (r *Recorder) Publish(s Sample, disk bool) {
+	p := &snapshot{at: time.Now(), values: maps.Clone(s)}
+	if disk {
+		r.disk.Store(p)
+	} else {
+		r.local.Store(p)
+	}
+}
+
+const localTTL = 5 * time.Second
+const diskTTL = 3 * time.Minute
+
+type Observation struct {
+	Source     string   `json:"source"`
+	AgeSeconds *float64 `json:"age_seconds"`
+	Available  bool     `json:"available"`
+}
+
+type Diagnostic struct {
+	Version       int                `json:"version"`
+	Authoritative bool               `json:"authoritative"`
+	Sources       []Observation      `json:"sources"`
+	Values        map[string]float64 `json:"values"`
+}
+
+func (r *Recorder) gauges(now time.Time) (Sample, []Observation) {
+	out := Sample{}
+	out.Set("runtime_up", "MMDB service process serving this exporter.", 1)
+	out.Set("runtime_uptime_seconds", "Time since the exporter was enabled in this process.", now.Sub(r.start).Seconds())
+	observations := make([]Observation, 0, 2)
+	for _, source := range []struct {
+		name   string
+		sample *snapshot
+		ttl    time.Duration
+	}{{"local", r.local.Load(), localTTL}, {"storage", r.disk.Load(), diskTTL}} {
+		observation := Observation{Source: source.name}
+		if source.sample != nil {
+			age := max(0, now.Sub(source.sample.at).Seconds())
+			observation.AgeSeconds = &age
+			out.Set(source.name+"_observation_age_seconds", "Age of last successful observation.", age)
+			if now.Sub(source.sample.at) <= source.ttl {
+				maps.Copy(out, source.sample.values)
+				observation.Available = true
+			}
+		}
+		out.Bool(source.name+"_observation_available", "Observation exists and is within the freshness limit.", observation.Available)
+		observations = append(observations, observation)
+	}
+	return out, observations
+}
+
+func (r *Recorder) Diagnostic() Diagnostic {
+	values, sources := r.gauges(time.Now())
+	result := Diagnostic{Version: 1, Sources: sources, Values: make(map[string]float64, len(values))}
+	for key, value := range values {
+		result.Values[key] = value.value
+	}
+	return result
+}
+
+func (r *Recorder) render() []byte {
+	var out bytes.Buffer
+	sample, _ := r.gauges(time.Now())
+	for _, name := range slices.Sorted(maps.Keys(sample)) {
+		v := sample[name]
+		fmt.Fprintf(&out, "# HELP %s %s\n# TYPE %s gauge\n%s %g\n", name, v.help, name, name, v.value)
+	}
+	for i, f := range families {
+		name := "mmdb_" + f.name
+		kind := "counter"
+		if f.histogram {
+			kind = "histogram"
+		}
+		fmt.Fprintf(&out, "# HELP %s %s\n# TYPE %s %s\n", name, f.help, name, kind)
+		for j := range r.data[i] {
+			v := &r.data[i][j]
+			labels := ""
+			if f.label != "" {
+				labels = fmt.Sprintf("%s=%q", f.label, f.values[j])
+			}
+			if !f.histogram {
+				if labels != "" {
+					labels = "{" + labels + "}"
+				}
+				fmt.Fprintf(&out, "%s%s %d\n", name, labels, v.count.Load())
+				continue
+			}
+			var count uint64
+			for b, le := range buckets {
+				count += v.bins[b].Load()
+				fmt.Fprintf(&out, "%s_bucket{%s,le=%q} %d\n", name, labels, fmt.Sprint(le), count)
+			}
+			count += v.count.Load()
+			fmt.Fprintf(&out, "%s_bucket{%s,le=\"+Inf\"} %d\n%s_sum{%s} %g\n%s_count{%s} %d\n",
+				name, labels, count, name, labels, float64(v.sum.Load())/float64(time.Second), name, labels, count)
+		}
+	}
+	return out.Bytes()
+}

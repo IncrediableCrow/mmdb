@@ -271,7 +271,7 @@ func (m *machine) applyLegacyAdmissionRetry(id Identity, index uint64, q Transac
 		}
 		previous = row
 	}
-	out, code, changed := t.transitionResolved(id, index, q, false, false, previous)
+	out, code, changed := t.transitionResolved(id, index, q, false, false, previous, nil)
 	result.result.Transaction, result.result.Rejection = &out, code
 	if changed {
 		retained := record{command: c, result: result.result}
@@ -295,7 +295,7 @@ func (t *transactionState) applyOperationalTransition(id Identity, index, alloca
 	if q.ID != "" && q.Operation != RegisterAndAdmit && t.records[q.ID].AtomicAllocation == 0 {
 		code = "stale_retry"
 	} else {
-		out, code, changed = t.transitionResolved(id, index, q, false, false, nil)
+		out, code, changed = t.transitionResolved(id, index, q, false, false, nil, nil)
 	}
 	if code == "" && q.FreshnessVersion == 1 {
 		switch q.Operation {

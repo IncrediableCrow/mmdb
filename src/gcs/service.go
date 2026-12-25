@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"go.etcd.io/raft/v3"
 	pb "go.etcd.io/raft/v3/raftpb"
@@ -18,6 +19,7 @@ import (
 	"mmdb/protocol"
 	"mmdb/protocol/manifest"
 	"mmdb/src/foundation"
+	"mmdb/src/observability"
 )
 
 const maxPending = 128
@@ -36,6 +38,8 @@ type Service struct {
 	done              chan struct{}
 	inbox             chan func(*loop)
 	status            atomic.Pointer[Status]
+	observation       atomic.Pointer[Observation]
+	metrics           *observability.Recorder
 	archiveReplayBusy atomic.Bool
 }
 
@@ -88,10 +92,10 @@ func start(ctx context.Context, config Config, storage Storage, transport Transp
 		return nil, foundation.Wrap(foundation.StorageFailure, "gcs.start.raft", err)
 	}
 	runCtx, cancel := context.WithCancel(ctx)
-	s := &Service{config: config, ctx: runCtx, cancel: cancel, done: make(chan struct{}), inbox: make(chan func(*loop), 64), atomicGate: make(chan struct{}, 1)}
+	s := &Service{metrics: observability.FromContext(ctx), config: config, ctx: runCtx, cancel: cancel, done: make(chan struct{}), inbox: make(chan func(*loop), 64), atomicGate: make(chan struct{}, 1)}
 	l := &loop{service: s, raw: raw, storage: storage, transport: transport, membership: initial.membership, configHistory: initial.configHistory,
 		applied: initial.applied, results: cloneRecords(initial.records), transactions: initial.transactions.clone(), transient: make(map[CommandID]record), appendJobs: make(chan appendJob, appendLimit), pending: make(map[CommandID]Command),
-		initialCommit: raw.BasicStatus().GetCommit(), transportState: "idle"}
+		snapshotIndex: snap.GetMetadata().GetIndex(), initialCommit: raw.BasicStatus().GetCommit(), transportState: "idle"}
 	l.publish("running")
 	go l.run(initial, beforeApply)
 	return s, nil
@@ -250,7 +254,16 @@ func (s *Service) Submit(ctx context.Context, command Command) (Receipt, error) 
 	return s.submit(ctx, command)
 }
 
-func (s *Service) submit(ctx context.Context, command Command) (Receipt, error) {
+func (s *Service) submit(ctx context.Context, command Command) (_ Receipt, result error) {
+	if s.metrics != nil {
+		start := time.Now()
+		defer func() {
+			s.metrics.Observe("raft_submit", time.Since(start))
+			if result != nil {
+				s.metrics.Add(observability.ProposalFailures, "", 1)
+			}
+		}()
+	}
 	command.Required = slices.Clone(command.Required)
 	return call(s, ctx, true, func(l *loop) (Receipt, error) {
 		raw := l.raw.BasicStatus()
@@ -291,6 +304,13 @@ func (s *Service) submit(ctx context.Context, command Command) (Receipt, error) 
 		}
 		if err := l.raw.Propose(data); err != nil {
 			return Receipt{}, foundation.Wrap(foundation.TemporaryUnavailable, "gcs.propose", err)
+		}
+		if s.metrics != nil {
+			route := "local"
+			if forward {
+				route = "forwarded"
+			}
+			s.metrics.Add(observability.Proposals, route, 1)
 		}
 		tracePerformanceCommand(s.config.Logger, "proposed", command, 0, len(data), "")
 		l.pending[command.ID] = command

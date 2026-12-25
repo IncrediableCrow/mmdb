@@ -148,7 +148,12 @@ func qualificationMembership(t *testing.T, retired uint64, summarized bool, lost
 			return transactionReply{out, err}
 		})
 		if result.err != nil || result.out.Grant.Index == 0 {
-			t.Fatalf("operational grant: %+v", result)
+			for id, node := range c.nodes {
+				if node != nil {
+					t.Logf("operational grant: member=%d status=%+v", id, node.Status())
+				}
+			}
+			t.Fatalf("operational grant: %v, outcome=%+v", result.err, result.out)
 		}
 		lost = result.out.Grant
 	}

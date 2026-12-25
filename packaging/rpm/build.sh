@@ -21,7 +21,7 @@ src="$out/tmp/mmdb-p13-0.1.0"
 mkdir -p "$src/packaging/rpm"
 cp -a src protocol scripts tests Makefile go.mod go.sum README.md THIRD_PARTY_NOTICES.md licenses "$src/"
 cp -a packaging/systemd "$src/packaging/"
-cp -a packaging/bootstrap "$src/packaging/"
+cp -a packaging/bootstrap packaging/monitoring "$src/packaging/"
 cp packaging/rpm/{stage.sh,build-deps.sh,go-toolchain.py,test-package.py,test-cluster.py,prepare-three-nodes.py} "$src/packaging/rpm/"
 find "$src" -type d -name __pycache__ -prune -exec rm -rf {} +
 go mod vendor -o "$src/vendor"

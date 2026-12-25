@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"mmdb/src/observability"
 	"net"
 	"os"
 	"path/filepath"
@@ -13,18 +15,19 @@ import (
 )
 
 type InitializationDefaults struct {
-	ReplacementAddresses []string          `json:"replacement_addresses,omitempty"`
-	BootstrapPeers       map[string]string `json:"bootstrap_peers,omitempty"`
-	StateRoot            string            `json:"state_root"`
-	RuntimeRoot          string            `json:"runtime_root"`
-	LegacyConfig         string            `json:"legacy_config"`
-	PKIRoot              string            `json:"pki_root"`
-	AdvertisedAddress    string            `json:"advertised_address"`
-	PeerPort             uint16            `json:"peer_port"`
-	PostgresPort         uint16            `json:"postgres_port"`
-	ManagementAddress    string            `json:"management_address,omitempty"`
-	ManagementPort       uint16            `json:"management_port,omitempty"`
-	SSHConfig            string            `json:"ssh_config,omitempty"`
+	Metrics              observability.Config `json:"metrics,omitempty"`
+	ReplacementAddresses []string             `json:"replacement_addresses,omitempty"`
+	BootstrapPeers       map[string]string    `json:"bootstrap_peers,omitempty"`
+	StateRoot            string               `json:"state_root"`
+	RuntimeRoot          string               `json:"runtime_root"`
+	LegacyConfig         string               `json:"legacy_config"`
+	PKIRoot              string               `json:"pki_root"`
+	AdvertisedAddress    string               `json:"advertised_address"`
+	PeerPort             uint16               `json:"peer_port"`
+	PostgresPort         uint16               `json:"postgres_port"`
+	ManagementAddress    string               `json:"management_address,omitempty"`
+	ManagementPort       uint16               `json:"management_port,omitempty"`
+	SSHConfig            string               `json:"ssh_config,omitempty"`
 }
 
 type initializationLaunch struct {
@@ -56,6 +59,15 @@ func ReadInitializationDefaults(path string) (InitializationDefaults, error) {
 	if d.StateRoot == d.RuntimeRoot || d.PeerPort == 0 || d.PostgresPort == 0 || d.PostgresPort > 65533 ||
 		(d.PeerPort >= d.PostgresPort && d.PeerPort <= d.PostgresPort+2) {
 		return d, errors.New("несовместимые каталоги или порты")
+	}
+	if d.Metrics.Enabled {
+		p := d.Metrics.Port
+		if p == 0 {
+			p = observability.DefaultPort
+		}
+		if p == d.PeerPort || p == d.ManagementPort || p >= d.PostgresPort && p <= d.PostgresPort+2 {
+			return d, errors.New("metrics port занят")
+		}
 	}
 	return d, nil
 }
@@ -107,6 +119,7 @@ func waitInitialization(ctx context.Context, d InitializationDefaults, held *ini
 			return launch, err
 		}
 		// Только наличие durable intent отличает новую установку.
+		waitingMetrics(observability.FromContext(ctx))
 		state := "WAITING_FOR_INIT"
 		if _, err := os.Stat(filepath.Join(d.StateRoot, "initialization", "plan.json")); err == nil {
 			state = "INITIALIZING"
@@ -150,6 +163,14 @@ func ServeInitializedNode(ctx context.Context, path string) error {
 	d, err := ReadInitializationDefaults(path)
 	if err != nil {
 		return &StartupError{err}
+	}
+	metrics, stopMetrics, metricsErr := observability.Start(d.Metrics)
+	if metricsErr != nil {
+		slog.Warn("metrics_listener_unavailable", "error", metricsErr)
+	}
+	defer stopMetrics()
+	if metrics != nil {
+		ctx = observability.WithRecorder(ctx, metrics)
 	}
 	// Пока transition не закончен всеми voters, штатный запуск выбранной
 	// версии остаётся закрытым независимо от наличия quorum.

@@ -713,3 +713,87 @@ read-only authoritative polling после подачи запроса. Exit 0 �
 При потере ответа управляющей мутации или systemd restart применяется exit 4
 со state `OPERATION_UNKNOWN` либо `RESTART_UNKNOWN`. При `--wait` выполняется
 только чтение authoritative state до применимого подтверждения или timeout.
+
+## Monitoring and Diagnostics
+
+Включите встроенный экспортёр в `/etc/mmdb/mmdb.conf` и примените
+конфигурацию штатным согласованным перезапуском участника.
+
+```json
+"metrics": {"enabled": true, "listen_address": "127.0.0.1", "port": 57433}
+```
+
+По умолчанию экспортёр выключен. При включении без явного адреса и порта
+он слушает `127.0.0.1:57433` по TCP. Для удалённого сбора задайте адрес
+закрытой сети мониторинга и разрешите вход только с адресов сборщиков
+на firewall. Для защищённого HTTP-сбора используйте TLS-прокси на стороне
+инфраструктуры. Экспортёр не аутентифицирует HTTP-клиентов. Management mTLS
+остаётся на собственном порту. Сбой bind экспортёра записывается в журнал
+сервиса, рабочий runtime продолжает запуск. Настройка порта метрик должна
+отличаться от портов MMDB и PostgreSQL.
+
+```sh
+curl -fsS --max-time 4 http://127.0.0.1:57433/metrics
+mmdbctl metrics
+mmdbctl diagnostics --json
+runuser -u mmdb-preview -- mmdbctl cluster readiness /var/lib/mmdb/initialization/config.json
+```
+
+`GET /metrics` возвращает Prometheus text 0.0.4 с HELP и TYPE.
+`GET /diagnostics` возвращает JSON версии 1 с локальными gauges,
+`authoritative: false`, возрастом и доступностью источников. В отчёте
+отсутствуют SQL, строки пользователей, ключи и пароли. Используйте
+`mmdbctl status` для авторитетной проверки состояния узлов и
+`mmdbctl recovery status --json` для точного статуса recovery.
+Одновременно обслуживаются до двух запросов из максимум восьми
+соединений. Время записи ограничено тремя секундами.
+
+| Метрики | Как читать |
+|---|---|
+| `mmdb_runtime_up`, `mmdb_postgres_up`, `mmdb_gcs_up` | Работа экспортёра, наблюдаемая доступность PostgreSQL и работа локального Raft loop. |
+| `mmdb_cluster_quorum`, `mmdb_node_ready`, `mmdb_node_admission_available` | Результат недавней явной проверки readiness. Через пять секунд без новой проверки значение исчезает. Известный Raft leader сам по себе не подтверждает quorum. |
+| `mmdb_raft_commit_index`, `mmdb_raft_applied_index`, `mmdb_raft_apply_lag_entries` | Позиции Raft. Отдельно следите за `mmdb_release_position`, `mmdb_agreed_frontier` и `mmdb_replication_lag_positions`, измеряемыми в позициях решений. |
+| `mmdb_admission_refusals_total`, `mmdb_admission_waits_total` | Явные отказы и ожидания на split-floor IPC. Причины включают readiness, watermark, занятые domains, soft gate, hard hold и drain. PostgreSQL-отказы до adapter не входят в эти counters. |
+| `mmdb_transaction_decisions_total`, `mmdb_release_total` | Локально применённые решения и позиции RELEASE. Для общего числа используйте один voter за интервал, поскольку остальные реплицируют те же события. Snapshot может перенести состояние без воспроизведения событий. |
+| `mmdb_transaction_completion_total`, `mmdb_transaction_unknown_total` | Локальное подтверждение original ACK evidence, результат записи в Unix IPC и наблюдаемые сервером неопределённые исходы. Подтверждение клиента измеряется снаружи. |
+| `mmdb_certification_attempts_total`, `mmdb_certification_aborts_total`, `mmdb_certification_dependencies_total` | Результат локальной проверки, первый доказанный класс конфликта и форма захваченной зависимости. Отрицательный lookup не выделяется отдельной формой evidence. |
+| `mmdb_transaction_stage_duration_seconds` | Histogram локальных интервалов в секундах. Стадии измеряются независимо, в том числе при повторных попытках, и их нельзя складывать. `execution` — время между выдачей permission и запросом FINALIZE; `ack_evidence` включает существующие повторные проверки. |
+| `mmdb_archive_bytes`, `mmdb_gcs_wal_bytes`, `mmdb_derived_index_bytes`, `mmdb_postgres_data_bytes`, `mmdb_postgres_wal_bytes` | Фоновый обход раз в минуту. Суффикс `_allocated_bytes` показывает реально выделенные блоки файлов. PostgreSQL data исключает `pg_wal`, архив и GCS могут включать staging и предыдущее поколение. Размеры могут отсутствовать, если обход превысил бюджет или путь недоступен. |
+| `mmdb_recovery_pins`, `mmdb_stop_reservations`, `mmdb_managed_recovery_active`, `mmdb_revoked_unclosed_allocations` | Локально применённые recovery и maintenance состояния. Отозванное allocation само по себе не доказывает потерю closure evidence. |
+
+Отсутствующее измерение не равно нулю. Проверяйте
+`mmdb_local_observation_available` и `mmdb_storage_observation_available`,
+возраст наблюдений и отдельные признаки доступности обхода. Счётчики относятся
+к процессу и сбрасываются после его перезапуска. Для анализа используйте
+`rate()` или `increase()` вместо абсолютного сравнения между процессами.
+
+При UNKNOWN сопоставьте последние события origin из `journalctl -u mmdb`
+по transaction ID, allocation или XID. Ошибка decision lookup и отсутствие
+ACK evidence относятся к разным этапам. Для точного исхода используйте
+`mmdb_client.transaction_status(key)` с исходным ключом, если он имеется.
+Повтор пользовательского SQL создаёт новую попытку.
+
+### Prometheus, Grafana и правила оповещений
+
+В каталоге `packaging/monitoring` и в `share/monitoring` установленного
+versioned prefix находятся `prometheus.yml`, `alerts.yml` и `grafana.json`.
+Укажите реальные targets и импортируйте dashboard с источником Prometheus.
+Пороги в примере настраиваются под нагрузку и размер хранилища.
+
+| Alert | Пример условия | Действие |
+|---|---|---|
+| QuorumLost | Readiness сообщает отсутствие quorum 30 с при регулярных внешних проверках | Сверьте статус оставшихся voters и сетевую доступность. Пропущенная проверка оставляет значение неизвестным. |
+| NodeUnavailable | Scrape недоступен 1 мин | Проверьте конфигурацию экспортёра, firewall и журнал сервиса. |
+| NodeNotReady | Не READY или PostgreSQL недоступен 2 мин | Проверьте readiness и recovery. |
+| ReplicationLag | Разница RELEASE и локального prefix выше 8 позиций 2 мин | Проверьте recovery и доступность донора. |
+| FrequentLeaderChanges | Больше пяти смен за пять минут, условие держится 2 мин | Сверьте leader, term и транспорт у всех voters. |
+| HighAdmissionRefusalRate | Более 10% наблюдаемых admission opens в течение 5 мин | Разложите отказы по reason, проверьте watermark, execution domains и retention gate. |
+| HighUnknownRate | Больше пяти серверных UNKNOWN за пять минут, условие держится 2 мин | Сопоставьте stage с authoritative outcome. |
+| HighCertificationAbortRate | Более одного конфликта в секунду 5 мин | Проверьте долю relation-wide зависимостей и конфликтующие операции. |
+| HighCommitLatency | p95 проверки ACK evidence выше 2 с на протяжении 5 мин | Сопоставьте с latency Raft, receipt и RELEASE. Это часть пути COMMIT. |
+| TransportQueueSaturation | Очередь больше 80% или были переполнения, условие держится 1 мин | Сверьте RPC errors и доступность peers. |
+| RetentionBlocked | Hard hold без продвижения archive coverage 5 мин | Проверьте maintenance, active transactions и closure. |
+| RegistrationCapacityLow | Занято больше 75% слотов 2 мин | Проверьте archive coverage и pressure. |
+| RecoveryStalled | Recovery без видимого replay 10 мин | Сверьте фазу, donor и transfer, включая продолжительный S1. |
+| UnresolvedClosure | Отозванное allocation остаётся открытым 3 мин | Получите authoritative `mmdbctl recovery status --json`. |
+| DiskSpaceLow | Свободно менее 10 GiB 5 мин | Сверьте allocated bytes архива, WAL и временных поколений. |

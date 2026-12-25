@@ -14,9 +14,11 @@ import (
 
 	"mmdb/protocol"
 	"mmdb/src/foundation"
+	"mmdb/src/observability"
 )
 
 type loop struct {
+	snapshotIndex       uint64
 	finalizationChanged chan struct{}
 	membership          Membership
 	configHistory       []membershipEntry
@@ -304,12 +306,14 @@ func (l *loop) publish(state string) {
 	if state == "halted" {
 		storage = "quarantined"
 	}
-	s.status.Store(&Status{
+	status := &Status{
 		Epoch: l.membership.Epoch, ErrorClass: l.errorClass, TransportDrops: l.transportDrops, Member: s.config.Member, Term: raw.GetTerm(), Leader: protocol.MemberID(raw.Lead),
 		Role: raw.RaftState.String(), Committed: raw.GetCommit(), Applied: l.applied,
 		Pending: len(l.pending), PendingAppend: l.inflight, PendingApply: len(l.queue), State: state, Storage: storage, Transport: l.transportState,
 		LastApply: l.lastApply, Protocol: s.config.Version, Caps: Capabilities{ServiceCommands: state == "running", Durable: s.config.StorageTrial && state == "running", Snapshots: s.config.StorageTrial && state == "running"},
-	})
+	}
+	s.status.Store(status)
+	l.observe(status)
 }
 
 func (l *loop) ready() {
@@ -341,6 +345,9 @@ func (l *loop) ready() {
 func (l *loop) finishSave(result savedBatch) error {
 	l.inflight--
 	if result.job.compact != nil {
+		if result.err == nil {
+			l.snapshotIndex = result.job.compact.index
+		}
 		result.job.compact.done <- result.err
 		if result.err == nil || foundation.Classify(result.err) == foundation.UnsupportedCapability {
 			return nil
@@ -428,7 +435,11 @@ func (l *loop) send(message *pb.Message) {
 		return
 	}
 	peer := Peer{Cluster: id.Cluster, Member: to, Epoch: id.Epoch, Version: id.Version}
+	if l.service.metrics != nil {
+		l.service.metrics.Add(observability.TransportFrames, frameKind(message), 1)
+	}
 	if err := l.transport.TrySend(l.service.ctx, peer, proto.CloneOf(message)); err != nil {
+		l.service.metrics.Add(observability.TransportDrops, "", 1)
 		if message.GetType() == pb.MsgSnap {
 			l.raw.ReportSnapshot(uint64(to), raft.SnapshotFailure)
 		}
@@ -440,6 +451,7 @@ func (l *loop) send(message *pb.Message) {
 }
 
 func applyWorker(ctx context.Context, m *machine, before func(context.Context), jobs <-chan applyJob, completed chan<- appliedBatch, logger *slog.Logger) {
+	metrics := observability.FromContext(ctx)
 	for {
 		select {
 		case <-ctx.Done():
@@ -464,10 +476,49 @@ func applyWorker(ctx context.Context, m *machine, before func(context.Context), 
 				priorActive := m.transactions.active
 				priorFrontier, priorRelease := m.transactions.sequence, m.transactions.floor
 				priorGrant := m.transactions.records[priorActive].Grant.Index
+				priorArchive := m.transactions.activeArchive.Manifest.Through
+				var priorSlots [executionDomains]executionSlot
+				var priorManaged bool
+				if metrics != nil {
+					priorSlots = m.transactions.executionPermissions[m.identity.Member]
+					priorManaged = m.transactions.maintenance != nil && m.transactions.maintenance.RestartClose
+				}
+				m.metrics = metrics
 				r, err := m.apply(entry)
 				if err != nil {
 					result.err = err
 					break
+				}
+				if metrics != nil {
+					if slots := m.transactions.executionPermissions[m.identity.Member]; slots != priorSlots {
+						for i, slot := range slots {
+							if slot.Number != 0 && slot.Revoked == entry.GetIndex() && priorSlots[i].Revoked != slot.Revoked {
+								metrics.Add(observability.ExecutionRevocations, "", 1)
+							}
+						}
+					}
+					if !priorManaged && m.transactions.maintenance != nil && m.transactions.maintenance.RestartClose {
+						metrics.Add(observability.ManagedRecovery, "", 1)
+					}
+					if m.transactions.floor > priorRelease {
+						metrics.Add(observability.Releases, "", m.transactions.floor-priorRelease)
+					}
+					if m.transactions.activeArchive.Manifest.Through > priorArchive {
+						metrics.Add(observability.RetentionCycles, "", 1)
+					}
+					if m.transactions.sequence > priorFrontier && r != nil && r.result.Transaction != nil {
+						out := r.result.Transaction
+						decision := "other"
+						if out.Decision == Commit {
+							decision = "commit"
+						} else if out.Decision == Abort {
+							decision = "abort"
+							if out.Reason == "CERTIFICATION" {
+								decision = "certification_abort"
+							}
+						}
+						metrics.Add(observability.AppliedDecisions, decision, 1)
+					}
 				}
 				if logger != nil {
 					w := m.transactions.readyPublication
@@ -545,6 +596,7 @@ func (l *loop) finishApply(result appliedBatch) error {
 	}
 	l.membership, l.configHistory = result.membership, result.configHistory
 	if result.snapshot != nil {
+		l.snapshotIndex = result.snapshot.applied
 		if err := l.respond(result.responses); err != nil {
 			return err
 		}
@@ -592,4 +644,26 @@ func (l *loop) finishApply(result appliedBatch) error {
 	l.publishFinalizationChange(before, result.snapshot != nil)
 
 	return nil
+}
+
+func frameKind(m *pb.Message) string {
+	switch m.GetType() {
+	case pb.MsgHeartbeat:
+		return "heartbeat"
+	case pb.MsgHeartbeatResp:
+		return "heartbeat_response"
+	case pb.MsgApp:
+		if len(m.GetEntries()) == 0 {
+			return "empty_append"
+		}
+		return "append"
+	case pb.MsgAppResp:
+		return "append_response"
+	case pb.MsgProp:
+		return "proposal"
+	case pb.MsgSnap:
+		return "snapshot"
+	default:
+		return "other"
+	}
 }

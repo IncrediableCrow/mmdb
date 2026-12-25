@@ -14,6 +14,7 @@ import (
 
 	"mmdb/protocol"
 	"mmdb/src/foundation"
+	"mmdb/src/observability"
 )
 
 const (
@@ -56,6 +57,7 @@ type record struct {
 }
 
 type machine struct {
+	metrics                *observability.Recorder
 	updatedAtomicRecords   []record
 	archiveApplyError      error
 	installActiveArchive   ActiveArchiveInstaller
@@ -359,7 +361,7 @@ func (m *machine) applySnapshotEntry(e *pb.Entry, summary *decisionSummary) (*re
 			}
 			out, code, changed = m.transactions.checkpointTransitionKnown(identity, e.GetIndex(), q, found && cert.RetiredIndex != 0)
 		} else {
-			out, code, changed = m.transactions.transitionResolved(identity, e.GetIndex(), q, summary != nil, m.replaying, archived)
+			out, code, changed = m.transactions.transitionResolved(identity, e.GetIndex(), q, summary != nil, m.replaying, archived, m.metrics)
 		}
 		if summary != nil && changed {
 			tx := m.transactions.records[q.ID]

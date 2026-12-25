@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Изолированная проверка пользовательского init через реальные SSH и PostgreSQL."""
+import urllib.request
 import argparse
 import concurrent.futures
 import importlib.util
@@ -67,6 +68,7 @@ def main():
     parser.add_argument("--replacement-unavailable", action="store_true", help="Потеря PGDATA и GCS старого voter в отдельном fixture")
     parser.add_argument("--replacement-interrupt", action="store_true", help="Restart surviving voters при действующем replacement lease")
     parser.add_argument("--recovery", action="store_true", help="Потеря PGDATA после инициализации в отдельном fixture")
+    parser.add_argument("--observability", action="store_true", help="Проверка локальных метрик на реальном кластере")
     parser.add_argument("--retention", action="store_true", help="Ограниченный ordinary workload до automatic retention")
     parser.add_argument("--prestop", action="store_true", help="Конкурентные согласованные остановки и возврат")
     parser.add_argument("--prestop-recovery", action="store_true", help="S1 после согласованной остановки с сохранением прежнего PGDATA")
@@ -169,6 +171,10 @@ def main():
                 value["bootstrap_peers"] = {ip: f"{ip}.{args.fqdn_suffix}" if args.fqdn_suffix else ip for ip in nodes}
                 value["replacement_addresses"] = ["127.0.0.14"]
                 config.write_text(json.dumps(value))
+            if args.observability:
+                value = json.loads(config.read_text())
+                value["metrics"] = {"enabled": True, "listen_address": node, "port": args.port+40}
+                config.write_text(json.dumps(value))
             os.chmod(config, 0o644)
             configs.append(config)
             if not args.native:
@@ -205,6 +211,16 @@ def main():
             else:
                 raise RuntimeError(f"WAITING_FOR_INIT недоступен: {config}")
         print("I02 WAITING_FOR_INIT PASS", flush=True)
+        local_http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        def scrape(i, path="diagnostics"):
+            with local_http.open(f"http://{nodes[i-1]}:{args.port+40}/{path}", timeout=4) as response:
+                return json.load(response)["values"] if path == "diagnostics" else response.read().decode()
+        if args.observability:
+            for i in (1, 2, 3):
+                state = scrape(i)
+                assert state["mmdb_runtime_up"] == 1 and state["mmdb_postgres_up"] == 0
+                assert "mmdb_release_position" not in state and "mmdb_cluster_quorum" not in state
+            print("O01/O05/O24 WAITING_FOR_INIT local metrics PASS", flush=True)
         if args.native:
             # Реальные TLS сессии, отрицательные запросы до любого durable plan.
             def native_request(pki, address, payload):
@@ -531,8 +547,32 @@ def main():
                 confirmed.add(key)
                 expected[key] = (amount,token,i)
                 return True
+            if args.observability:
+                def counter(i, expression):
+                    return float(next(line.split()[-1] for line in scrape(i,"metrics").splitlines()
+                                      if line.startswith(expression+" ")))
+                before = [counter(i,'mmdb_transaction_decisions_total{decision="commit"}') for i in (1,2,3)]
+                ack_before = [counter(i,'mmdb_transaction_completion_total{result="written"}') for i in (1,2,3)]
             for i in (1,2,3):
                 ordinary(i, 100+i)
+            if args.observability:
+                wait_all()
+                target = admin(1,"status")["Global"]["RequiredWatermark"]
+                deadline = time.monotonic()+15
+                while time.monotonic()<deadline:
+                    snapshots = [scrape(i) for i in (1,2,3)]
+                    if all(m.get("mmdb_release_position")==target and m.get("mmdb_cluster_quorum")==1 for m in snapshots):
+                        break
+                    time.sleep(.25)
+                else:
+                    raise RuntimeError("metrics RELEASE или quorum не совпали с authoritative наблюдением")
+                for i in (1,2,3):
+                    assert counter(i,'mmdb_transaction_decisions_total{decision="commit"}')-before[i-1] == 3
+                    assert counter(i,'mmdb_transaction_completion_total{result="written"}')-ack_before[i-1] == int(100+i in confirmed)
+                    assert "pgpass" not in scrape(i,"metrics") and "BEGIN PRIVATE KEY" not in scrape(i,"metrics")
+                (root/"observability.json").write_text(json.dumps({"release":target,"nodes":snapshots},indent=2))
+                print("O09/O28/O29 exact metrics and authoritative RELEASE PASS",target,flush=True)
+
             # Штатный restart всех runtime; повторный init не выполняется.
             for i, worker in enumerate(workers, 1):
                 admin(i, "stop")
@@ -551,6 +591,18 @@ def main():
                     evidence=json.loads(result.stdout)
                     if evidence["runtime_initialized"] and not evidence["quorum"] and evidence["members"]:
                         print("I26 no quorum:",json.dumps(evidence),flush=True)
+                        if args.observability:
+                            q_deadline = time.monotonic()+3
+                            while time.monotonic() < q_deadline:
+                                sample = scrape(1)
+                                if sample.get("mmdb_cluster_quorum") == 0:
+                                    break
+                                time.sleep(.1)
+                            else:
+                                raise RuntimeError("экспортёр не отразил authoritative отказ quorum")
+                            assert sample["mmdb_runtime_up"]==1
+                            assert counter(1,'mmdb_transaction_completion_total{result="written"}')==0
+                            print("O06/O21/O22 process restart, no quorum and reset PASS",flush=True)
                         if args.prestop:
                             denied = sp.run([ctl,"prepare-stop","--config",configs[0],"--json"],capture_output=True,text=True,timeout=30)
                             assert denied.returncode != 0 and not json.loads(denied.stdout)["allowed"], denied.stdout

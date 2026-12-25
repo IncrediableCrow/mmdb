@@ -2,6 +2,7 @@ package integration
 
 import (
 	"context"
+	"mmdb/src/observability"
 	"time"
 )
 
@@ -30,10 +31,14 @@ func (r *cluster) compactLocalWAL(m *memberRuntime) {
 			ctx, cancel := context.WithTimeout(r.ctx, r.c.timeout())
 			err := node.Compact(ctx)
 			cancel()
+			r.metrics.Observe("wal_compaction", time.Since(start))
 			if err == nil {
+				r.metrics.Add(observability.Compactions, "ok", 1)
 				remaining, _ := store.WALSegments()
 				r.log.Info("automatic_wal_compaction", "member", m.spec.ID, "segments_before", used,
 					"segments_after", remaining, "elapsed", time.Since(start))
+			} else {
+				r.metrics.Add(observability.Compactions, "error", 1)
 			}
 		}
 	}

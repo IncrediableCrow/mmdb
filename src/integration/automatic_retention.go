@@ -125,7 +125,9 @@ func (r *cluster) automaticRetention(m *memberRuntime) {
 			if m.controller != nil && m.probe != nil && m.last.Phase == recovery.Ready && m.probe.Origin.Epoch == state.Epoch {
 				// Потоковая локальная работа может занимать время, зависящее
 				// от user data. Каждый GCS agreement имеет штатный timeout.
+				started := time.Now()
 				r.advanceRetention(r.ctx, m, node, state, quiet, &prepared)
+				r.metrics.Observe("retention", time.Since(started))
 			}
 			m.mu.Unlock()
 		}

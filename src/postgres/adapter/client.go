@@ -16,6 +16,7 @@ import (
 	"mmdb/protocol"
 	"mmdb/src/foundation"
 	"mmdb/src/gcs"
+	"mmdb/src/observability"
 	"mmdb/src/postgres/remoteapply"
 )
 
@@ -395,6 +396,18 @@ func adapterBackendPID(conn *net.UnixConn) int32 {
 }
 
 func (p *Probe) traceClientReply(conn *net.UnixConn, phase, correlation string, live gcs.TransactionOutcome, err error) {
+	switch phase {
+	case "grant_confirm":
+		p.Metrics.Add(observability.Unknown, "grant", 1)
+	case "admission":
+		p.Metrics.Add(observability.Unknown, "reserve", 1)
+	case "ack_evidence":
+		p.Metrics.Add(observability.Unknown, "completion", 1)
+	case "ack_write":
+		p.Metrics.Add(observability.Unknown, "ipc_response", 1)
+	case "decision_lookup", "decision_authority":
+		p.Metrics.Add(observability.Unknown, phase, 1)
+	}
 	if p.Logger == nil {
 		return
 	}
@@ -625,7 +638,7 @@ func (p *Probe) clientClaim(ctx, request context.Context, node *gcs.Service, con
 	ack, cancel := context.WithTimeout(ctx, 4500*time.Millisecond)
 	defer cancel()
 	_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-	if !p.clientACK(ack, live.ID) {
+	if !p.clientACK(ack, live.ID, nil) {
 		p.traceClientReply(conn, "ack_evidence", suffix, live, ack.Err())
 		markUnfinished()
 		write("UNKNOWN")
@@ -638,7 +651,7 @@ func (p *Probe) clientClaim(ctx, request context.Context, node *gcs.Service, con
 	}
 }
 
-func (p *Probe) clientACK(ctx context.Context, id protocol.TransactionID) bool {
+func (p *Probe) clientACK(ctx context.Context, id protocol.TransactionID, progress *remoteapply.ACKProgress) bool {
 	var w *remoteapply.Worker
 	var authority *gcs.Service
 	defer func() {
@@ -663,7 +676,7 @@ func (p *Probe) clientACK(ctx context.Context, id protocol.TransactionID) bool {
 			if !p.AtomicAUTO {
 				attempt, cancel = context.WithTimeout(ctx, 400*time.Millisecond)
 			}
-			eligible, err := w.ACKEligible(attempt, id)
+			eligible, err := w.ACKEligibleObserved(attempt, id, progress)
 			expired := attempt.Err() == context.DeadlineExceeded
 			cancel()
 			if p.Logger != nil {
