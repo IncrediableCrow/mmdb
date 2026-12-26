@@ -702,6 +702,55 @@
           "legendFormat": "{{instance}} {{stage}}"
         }
       ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Допуск до выдачи разрешения",
+      "id": 21,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 90,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(mmdb_admission_refusals_total{reason=~\"reserve_budget|execute_budget|execute_unavailable|reserve_unknown|execute_unknown\"}[5m])",
+          "legendFormat": "{{instance}} {{reason}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Ошибки и отложенные проверки WAL",
+      "id": 22,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 90,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(mmdb_gcs_wal_compaction_errors_total[5m])",
+          "legendFormat": "{{instance}} errors {{reason}}"
+        },
+        {
+          "refId": "B",
+          "expr": "rate(mmdb_gcs_wal_compaction_deferred_total[5m])",
+          "legendFormat": "{{instance}} deferred {{reason}}"
+        }
+      ]
     }
   ]
 }

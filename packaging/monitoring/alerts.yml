@@ -86,3 +86,7 @@ groups:
         for: 2m
         annotations:
           summary: Очередь допуска переполняется или исчерпан бюджет ожидания. Проверьте READY, домены и задержку FINALIZE
+      - alert: WALCompactionFailure
+        expr: sum by (instance,reason) (increase(mmdb_gcs_wal_compaction_errors_total{reason!~"append_inflight|append_full|no_progress|installing|archive_pending|no_applied|stale_snapshot"}[5m])) > 0
+        annotations:
+          summary: Ошибка локальной compaction WAL. Проверьте причину, свободное место и журнал контроллера
