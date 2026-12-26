@@ -40,6 +40,7 @@ type peerLink struct {
 	address     string
 	client      *http.Client
 	raft        *http.Client
+	hints       *http.Client
 	normal      chan peerFrame
 	replication chan peerFrame
 	forward     chan peerFrame
@@ -52,6 +53,9 @@ func (l *peerLink) close() {
 	l.cancel()
 	l.client.CloseIdleConnections()
 	l.raft.CloseIdleConnections()
+	if l.hints != nil {
+		l.hints.CloseIdleConnections()
+	}
 }
 
 func (l *peerLink) queue(kind pb.MessageType) chan peerFrame {
@@ -177,7 +181,7 @@ func (p *peerNetwork) makeLink(id protocol.MemberID, binding gcs.MemberBinding) 
 		address: binding.Endpoint, binding: binding, ctx: ctx, cancel: cancel,
 		normal: make(chan peerFrame, 16), replication: make(chan peerFrame, 32), forward: make(chan peerFrame, 16),
 		heartbeat: make(chan peerFrame, 16), snapshots: make(chan peerFrame, 2),
-		client: client(4), raft: client(7),
+		client: client(4), raft: client(7), hints: client(2),
 	}
 }
 
@@ -281,6 +285,7 @@ func (p *peerNetwork) watchRoutes() {
 func (p *peerNetwork) start() error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/raft", p.receiveRaft)
+	mux.HandleFunc("POST /v1/finalize-hint", p.serveTurn)
 	mux.HandleFunc("POST /v1/learner-enrollment", p.serveLearnerEnrollment)
 	mux.HandleFunc("POST /v1/checkpoint", p.serveCheckpoint)
 	mux.HandleFunc("POST /v1/checkpoint-v2", p.serveCheckpoint)
@@ -370,6 +375,8 @@ func (p *peerNetwork) request(ctx context.Context, link *peerLink, route string,
 	} else {
 		if route == "/v1/raft" {
 			reply, err = link.raft.Do(req)
+		} else if route == "/v1/finalize-hint" {
+			reply, err = link.hints.Do(req)
 		} else {
 			reply, err = link.client.Do(req)
 		}

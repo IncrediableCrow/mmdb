@@ -18,6 +18,7 @@ import (
 )
 
 type loop struct {
+	scheduler           finalSchedule
 	snapshotIndex       uint64
 	admissionChanged    chan struct{}
 	admissionBefore     admissionSignal
@@ -318,6 +319,13 @@ func (l *loop) publish(state string) {
 		LastApply: l.lastApply, Protocol: s.config.Version, Caps: Capabilities{ServiceCommands: state == "running", Durable: s.config.StorageTrial && state == "running", Snapshots: s.config.StorageTrial && state == "running"},
 	}
 	s.status.Store(status)
+	if old != nil && !s.config.VariantBTrial && l.finalizationChanged != nil && (old.Term != status.Term || old.Leader != status.Leader) {
+		close(l.finalizationChanged)
+		l.finalizationChanged = nil
+	}
+	if len(l.scheduler.wait) > 0 || l.scheduler.selected.Allocation != 0 {
+		l.scheduleFinalizers(status, time.Now())
+	}
 	l.observe(status)
 }
 
@@ -638,6 +646,14 @@ func (l *loop) finishApply(result appliedBatch) error {
 		return err
 	}
 	for _, r := range result.records {
+		if tx := r.result.Transaction; tx != nil && !r.archiveReplay && tx.Grant.Index > l.scheduler.lastIndex && tx.Grant.Index == r.result.Index && tx.SplitFloor.Execution.Allocation != 0 {
+			if l.scheduler.last == tx.Grant.Origin.Member && l.service.config.Member == tx.Grant.Origin.Member {
+				l.service.metrics.Add(observability.FinalizeEvents, "repeated", 1)
+			}
+			l.scheduler.lastIndex = tx.Grant.Index
+			l.scheduler.last = tx.Grant.Origin.Member
+			l.scheduler.selected = ExecutionToken{}
+		}
 		if r.archiveReplay && l.service.config.Logger != nil {
 			l.service.config.Logger.Info("archive_command_replayed", "command", r.result.ID, "original_index", r.result.Index, "applied", result.index)
 		}

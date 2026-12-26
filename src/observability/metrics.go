@@ -67,6 +67,8 @@ const (
 	DomainTransitions
 	CompactionReasons
 	CompactionDeferred
+	FinalizeEvents
+	FinalizeGates
 )
 
 func counter(name, help, label, values string) family {
@@ -76,6 +78,8 @@ func counter(name, help, label, values string) family {
 const reserveResults = "budget local_busy pending_unknown boundary_occupied agreed_occupied reserved unknown authority unavailable other"
 
 var families = [...]family{
+	FinalizeEvents:       counter("finalize_events_total", "Local origin requests and leader scheduler events. Grants are observed at origin.", "event", "candidate call retry grant eligible selected competing repeated bypass cancelled fallback expired term_changed rejected"),
+	FinalizeGates:        counter("finalize_gate_total", "Leader eligibility gate transitions by bounded reason.", "reason", "admission_occupied insufficient_watermark insufficient_healthy_participants stale_execution ready_publication_occupied participant_draining membership_transition other"),
 	CompactionReasons:    counter("gcs_wal_compaction_errors_total", "Automatic WAL compaction calls that returned an error.", "reason", "append_inflight no_applied archive_pending no_progress append_full stale_snapshot installing validation snapshot archive_required inbox_full integrity enospc filesystem deadline cancelled other"),
 	CompactionDeferred:   counter("gcs_wal_compaction_deferred_total", "Local WAL scheduler ticks skipped before Compact.", "reason", "append_inflight no_progress"),
 	QueueEvents:          counter("admission_queue_events_total", "Local FIFO transitions and rechecks.", "event", "queued dequeued overflow timeout cancelled signal fallback retry"),
@@ -95,7 +99,7 @@ var families = [...]family{
 		"no_leader runtime_pending revoke_drain reserve_readiness_changed reserve_domains_changed runtime_changed retention_hard retention_soft maintenance_authority origin_changed delivery_pending readiness_pending readiness_below_release readiness_above_release execution_domains_full revoked_pending_closure waiter_occupied queue_full reserve_budget execute_budget reserve_unknown execute_unknown execute_unavailable admission_timeout admission_observation timeout other"),
 	Unknown:                   counter("transaction_unknown_total", "Server-observed UNKNOWN and uncertain IPC delivery.", "stage", "reserve grant decision_authority decision_lookup decision_reply completion ipc_response other"),
 	Completion:                counter("transaction_completion_total", "Original ACK evidence and Unix IPC write outcomes on this origin.", "result", "evidence written write_failed"),
-	Stages:                    {"transaction_stage_duration_seconds", "Local intervals on observed execution and completion paths.", "stage", strings.Fields("admission admission_wait queue_wait domain_wait reserve_pending execute_permission domain_hold release_to_closure domain_reuse reserve grant execution decide decision_lookup ack_evidence ipc_response ordered_apply receipt release certification raft_submit wal_compaction retention raft_rpc transport_queue management_request recovery durable_authority observed_wal_flush grant_to_slot_exit decision_to_first_receipt decision_to_second_receipt second_receipt_to_release local_request forwarded_request " + BackendStages), true},
+	Stages:                    {"transaction_stage_duration_seconds", "Local intervals on observed execution and completion paths.", "stage", strings.Fields("finalize_scheduler finalize_forwarded finalize_hint admission admission_wait queue_wait domain_wait reserve_pending execute_permission domain_hold release_to_closure domain_reuse reserve grant execution decide decision_lookup ack_evidence ipc_response ordered_apply receipt release certification raft_submit wal_compaction retention raft_rpc transport_queue management_request recovery durable_authority observed_wal_flush grant_to_slot_exit decision_to_first_receipt decision_to_second_receipt second_receipt_to_release local_request forwarded_request " + BackendStages), true},
 	Proposals:                 counter("raft_proposals_total", "Successfully submitted Raft service commands including forwarded commands and barriers.", "route", "local forwarded"),
 	ProposalFailures:          counter("raft_proposal_failures_total", "Errors returned by local command submission.", "", ""),
 	LeaderChanges:             counter("raft_leader_changes_total", "Locally observed changes to announced leader, including loss.", "", ""),
@@ -143,11 +147,12 @@ type snapshot struct {
 }
 
 type Recorder struct {
-	queueDepth, queueCapacity atomic.Int64
-	start                     time.Time
-	data                      [len(families)][]instrument
-	local                     atomic.Pointer[snapshot]
-	disk                      atomic.Pointer[snapshot]
+	queueDepth, queueCapacity  atomic.Int64
+	finalizeDepth, finalizeAge atomic.Int64
+	start                      time.Time
+	data                       [len(families)][]instrument
+	local                      atomic.Pointer[snapshot]
+	disk                       atomic.Pointer[snapshot]
 }
 
 type contextKey struct{}
@@ -257,12 +262,20 @@ func (r *Recorder) Queue(depth, capacity int) {
 		r.queueDepth.Store(int64(depth))
 	}
 }
+func (r *Recorder) Finalizers(n int, age time.Duration) {
+	if r != nil {
+		r.finalizeDepth.Store(int64(n))
+		r.finalizeAge.Store(int64(age))
+	}
+}
 func (r *Recorder) gauges(now time.Time) (Sample, []Observation) {
 	out := Sample{}
 	if limit := r.queueCapacity.Load(); limit > 0 {
 		out.Set("admission_queue_capacity", "Bound on local FIFO including its head.", float64(limit))
 		out.Set("admission_queue_depth", "Local admission entries including head.", float64(r.queueDepth.Load()))
 	}
+	out.Set("finalize_queue_depth", "Live requests in the local leader advisory queue.", float64(r.finalizeDepth.Load()))
+	out.Set("finalize_oldest_eligible_seconds", "Oldest locally eligible queued request at last scheduler observation.", time.Duration(r.finalizeAge.Load()).Seconds())
 	out.Set("runtime_up", "MMDB service process serving this exporter.", 1)
 	out.Set("runtime_uptime_seconds", "Time since the exporter was enabled in this process.", now.Sub(r.start).Seconds())
 	observations := make([]Observation, 0, 2)
@@ -293,7 +306,7 @@ func (r *Recorder) Diagnostic() Diagnostic {
 	for key, value := range values {
 		result.Values[key] = value.value
 	}
-	for _, metric := range []Metric{BackendEvents, BackendErrors, BackendRefusals, BackendLoss, FinalizationFailures, QueueEvents, ReserveOne, ReserveTwo, DomainTransitions, AdmissionRefusals, CompactionReasons, CompactionDeferred} {
+	for _, metric := range []Metric{BackendEvents, BackendErrors, BackendRefusals, BackendLoss, FinalizationFailures, QueueEvents, ReserveOne, ReserveTwo, DomainTransitions, AdmissionRefusals, CompactionReasons, CompactionDeferred, FinalizeEvents, FinalizeGates} {
 		for i, label := range families[metric].values {
 			result.Values["mmdb_"+families[metric].name+"."+label] = float64(r.data[metric][i].count.Load())
 		}

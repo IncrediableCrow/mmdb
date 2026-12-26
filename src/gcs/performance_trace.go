@@ -60,3 +60,24 @@ func tracePerformanceBarrier(log *slog.Logger, id CommandID) {
 		log.Info("p12_barrier", "id", id, "caller", runtime.FuncForPC(pc).Name())
 	}
 }
+
+// Наблюдение после передачи RegisterAndAdmit лидеру, до применения.
+// Не использует запросов к хранилищу или дополнительных барьеров.
+func (l *loop) traceFinalizeArrival(c Command) {
+	if !performanceTrace || c.Type != atomicRetryCommand || l.service.config.Logger == nil {
+		return
+	}
+	req, err := decodeAtomicRetry(c.Value)
+	if err != nil || req.Phase != "execute" || req.Admission == "" {
+		return
+	}
+	q, err := decodeTransaction(req.Admission)
+	if err != nil || q.Operation != RegisterAndAdmit || q.Execution == nil {
+		return
+	}
+	a := *q.Execution
+	t := l.transactions
+	slot, live := t.liveExecution(l.membership.identity(l.service.config.Identity), a)
+	ready := t.readiness[a.Owner.Member]
+	l.service.config.Logger.Info("finalize_arrival", "id", c.ID, "origin", a.Owner.Member, "allocation", a.Allocation, "domain", a.Domain, "runtime", a.Runtime, "epoch", a.Owner.Epoch, "xid", q.FullTransactionID, "floor", slot.Floor, "ready", ready.Ready, "watermark", ready.Watermark, "release", t.floor, "live", live, "active", t.records[t.active].Grant.Index, "maintenance", t.maintenance != nil, "gate", l.finalizeGate(a), "applied", l.applied, "term", l.service.Status().Term)
+}

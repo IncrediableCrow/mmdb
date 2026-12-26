@@ -317,6 +317,9 @@ func (s *Service) submit(ctx context.Context, command Command) (_ Receipt, resul
 				s.config.Logger.Info("execution_proposed", "pid", pid, "id", command.ID, "remaining_us", time.Until(d).Microseconds(), "forwarded", forward, "term", raw.GetTerm())
 			}
 		}
+		if !forward {
+			l.traceFinalizeArrival(command)
+		}
 		tracePerformanceCommand(s.config.Logger, "proposed", command, 0, len(data), "")
 		l.pending[command.ID] = command
 		return Receipt{command.ID}, nil
@@ -507,6 +510,9 @@ func (s *Service) Receive(ctx context.Context, peer Peer, message *pb.Message) e
 			}
 		}
 		err := l.raw.Step(message)
+		if err == nil && message.GetType() == pb.MsgProp {
+			l.traceFinalizeArrival(proposal.Command)
+		}
 		if errors.Is(err, raft.ErrStepPeerNotFound) {
 			return struct{}{}, foundation.Wrap(foundation.InvalidIdentity, "gcs.peer.step", err)
 		}

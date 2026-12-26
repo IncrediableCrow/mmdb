@@ -479,7 +479,15 @@ func (r *cluster) bindPostgresEpoch(m *memberRuntime) (remoteapply.Config, error
 		l.Close()
 		return remoteapply.Config{}, err
 	}
-	probe := &adapter.Probe{AdmissionMin: minimum, AdmissionCapacity: capacity, AdmissionPoll: poll, Logger: r.log, Metrics: r.metrics, Leader: r.leader, Origin: cfg.Origin, AtomicAUTO: atomicAUTO,
+	mode := os.Getenv("MMDB_FINALIZE_MODE")
+	if mode != "" && mode != "legacy" && mode != "event" && mode != "fair" {
+		l.Close()
+		return remoteapply.Config{}, fmt.Errorf("неверный MMDB_FINALIZE_MODE")
+	}
+	if !r.executionTrial || os.Getenv("MMDB_P123_PENDING") == "1" {
+		mode = ""
+	}
+	probe := &adapter.Probe{FinalizeMode: mode, FinalizeTurn: r.finalizeTurn, AdmissionMin: minimum, AdmissionCapacity: capacity, AdmissionPoll: poll, Logger: r.log, Metrics: r.metrics, Leader: r.leader, Origin: cfg.Origin, AtomicAUTO: atomicAUTO,
 		ObserveAtomic:          func(phase string) { r.archiveProcessCut(m, phase) },
 		RetentionAdmissionHeld: func() bool { return m.retentionAdmissionHeld.Load() == retentionHardHold },
 		RetentionPreparing: func() bool {

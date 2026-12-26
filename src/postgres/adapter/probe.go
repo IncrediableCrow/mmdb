@@ -22,6 +22,8 @@ import (
 const probeIntent = "mmdb-p5-read-only-probe-v1"
 
 type Probe struct {
+	FinalizeTurn            func(context.Context, *gcs.Service, gcs.ExecutionToken) bool
+	FinalizeMode            string
 	AdmissionCapacity       int
 	AdmissionPoll           bool
 	AdmissionMin            time.Duration

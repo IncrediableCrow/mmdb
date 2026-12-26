@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"mmdb/src/observability"
 	"time"
 
 	pb "go.etcd.io/raft/v3/raftpb"
@@ -311,6 +312,9 @@ func (m *machine) applyOperationalTransition(id Identity, index, allocation, run
 		}
 	}
 
+	if q.Operation == RegisterAndAdmit && q.Execution != nil && q.Origin.Member == id.Member && code != "" {
+		m.metrics.Add(observability.FinalizeEvents, "rejected", 1)
+	}
 	result.Transaction, result.Rejection = &out, code
 	if changed && q.ID != "" {
 		row := t.records[q.ID]
@@ -323,6 +327,7 @@ func (m *machine) applyOperationalTransition(id Identity, index, allocation, run
 	}
 }
 
+type finalizeTraceKey struct{}
 type executionTraceKey struct{}
 
 // WithExecutionTrace связывает попытку с командой только в локальном журнале.
@@ -339,6 +344,9 @@ func (s *Service) atomicRetry(ctx context.Context, req atomicRetryRequest) (Resu
 		if pid, ok := ctx.Value(executionTraceKey{}).(int); ok {
 			s.config.Logger.Info("execution_command", "pid", pid, "phase", req.Phase, "id", cmd.ID)
 		}
+	}
+	if a, ok := ctx.Value(finalizeTraceKey{}).(uint64); ok && s.config.Logger != nil {
+		s.config.Logger.Info("finalize_command", "allocation", a, "id", cmd.ID, "phase", req.Phase)
 	}
 	res, err := s.awaitTransaction(ctx, cmd)
 	if err == nil && res.Rejection != "" {

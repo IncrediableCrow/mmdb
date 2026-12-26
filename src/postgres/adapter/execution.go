@@ -727,6 +727,11 @@ func (p *Probe) awaitExecutionCut(ctx context.Context, conn *net.UnixConn, node 
 // awaitExecutionFinalization повторяет запрос только после доказанного
 // admission_occupied. UNKNOWN не даёт права на новую попытку Decide.
 func (p *Probe) awaitExecutionFinalization(ctx context.Context, conn *net.UnixConn, node *gcs.Service, scope gcs.TransactionScope, token gcs.ExecutionToken, xid uint64) (gcs.TransactionOutcome, error) {
+	p.Metrics.Add(observability.FinalizeEvents, "candidate", 1)
+	if os.Getenv("MMDB_BACKEND_TRACE") == "1" && p.Logger != nil {
+		st := node.Status()
+		p.Logger.Info("finalize_candidate", "origin", token.Owner.Member, "epoch", token.Owner.Epoch, "allocation", token.Allocation, "runtime", token.Runtime, "domain", token.Domain, "xid", xid, "term", st.Term, "leader", st.Leader, "mode", p.FinalizeMode)
+	}
 	if os.Getenv("MMDB_P123_COMPLETION_TRACE") != "1" {
 		return p.finalizeWithRetry(ctx, conn, node, scope, token, xid, nil)
 	}
@@ -742,6 +747,12 @@ func (p *Probe) awaitExecutionFinalization(ctx context.Context, conn *net.UnixCo
 
 func (p *Probe) finalizeWithRetry(ctx context.Context, conn *net.UnixConn, node *gcs.Service,
 	scope gcs.TransactionScope, token gcs.ExecutionToken, xid uint64, refusals map[foundation.Kind]int) (gcs.TransactionOutcome, error) {
+	if p.FinalizeMode == "fair" {
+		return p.fairFinalize(ctx, conn, node, scope, token, xid, refusals)
+	}
+	if p.FinalizeMode == "event" {
+		return p.waitFinalizationChange(ctx, conn, node, scope, token, xid, foundation.Wrap("timeout", "adapter.finalize.wait", nil), refusals)
+	}
 	out, err := p.observedFinalize(ctx, conn, node, scope, token, xid)
 	if code := foundation.Classify(err); refusals != nil && code != "" {
 		refusals[code]++
@@ -770,6 +781,7 @@ func (p *Probe) finalizeWithRetry(ctx context.Context, conn *net.UnixConn, node 
 		if state.Finalizer != 0 || state.ReadyPublication {
 			continue
 		}
+		p.Metrics.Add(observability.FinalizeEvents, "retry", 1)
 		out, err = p.observedFinalize(ctx, conn, node, scope, token, xid)
 		if code := foundation.Classify(err); refusals != nil && code != "" {
 			refusals[code]++
@@ -788,8 +800,12 @@ func (p *Probe) waitFinalizationChange(ctx context.Context, conn *net.UnixConn, 
 	var wakeups, fallback, checks int
 	traceSubscribe := os.Getenv("MMDB_P123_COMPLETION_TRACE") == "1"
 	if p.Logger != nil {
+		eventName := "p12_witness_wait"
+		if p.FinalizeMode == "event" || p.FinalizeMode == "fair" {
+			eventName = "finalize_event_wait"
+		}
 		defer func() {
-			p.Logger.Info("p12_witness_wait", "member", token.Owner.Member, "allocation", token.Allocation,
+			p.Logger.Info(eventName, "member", token.Owner.Member, "allocation", token.Allocation,
 				"wakeups", wakeups, "fallback", fallback, "authoritative_rechecks", checks)
 		}()
 	}
@@ -815,6 +831,9 @@ func (p *Probe) waitFinalizationChange(ctx context.Context, conn *net.UnixConn, 
 				return gcs.TransactionOutcome{}, last
 			}
 			continue
+		}
+		if checks > 0 || node.FinalizationNotifications() {
+			p.Metrics.Add(observability.FinalizeEvents, "retry", 1)
 		}
 		checks++
 		out, err := p.observedFinalize(ctx, conn, node, scope, token, xid)
@@ -938,12 +957,19 @@ func (p *Probe) awaitExecutionAdmission(ctx context.Context, conn *net.UnixConn,
 
 // Локальная трасса вызова. Порядок прихода не заменяет порядок apply.
 func (p *Probe) observedFinalize(ctx context.Context, conn *net.UnixConn, node *gcs.Service, scope gcs.TransactionScope, token gcs.ExecutionToken, xid uint64) (gcs.TransactionOutcome, error) {
-	if os.Getenv("MMDB_BACKEND_TRACE") != "1" || p.Logger == nil {
-		return node.FinalizeExecution(ctx, scope, token, xid)
-	}
+	p.Metrics.Add(observability.FinalizeEvents, "call", 1)
 	start := time.Now()
+	remote := node.Status().Role == "StateFollower"
 	out, err := node.FinalizeExecution(ctx, scope, token, xid)
-	p.Logger.Info("execution_finalize_probe", "member", token.Owner.Member, "allocation", token.Allocation, "backend_pid", adapterBackendPID(conn), "elapsed_us", time.Since(start).Microseconds(), "grant", out.Grant.Index, "result", foundation.Classify(err))
+	if remote {
+		p.Metrics.Observe("finalize_forwarded", time.Since(start))
+	}
+	if err == nil && out.Grant.Index != 0 {
+		p.Metrics.Add(observability.FinalizeEvents, "grant", 1)
+	}
+	if os.Getenv("MMDB_BACKEND_TRACE") == "1" && p.Logger != nil {
+		p.Logger.Info("execution_finalize_probe", "member", token.Owner.Member, "allocation", token.Allocation, "backend_pid", adapterBackendPID(conn), "elapsed_us", time.Since(start).Microseconds(), "grant", out.Grant.Index, "result", foundation.Classify(err))
+	}
 	return out, err
 }
 

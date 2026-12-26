@@ -199,6 +199,9 @@ func (s *Service) FinalizeExecution(ctx context.Context, scope TransactionScope,
 		}
 		q.PendingPredecessor = &witness
 	}
+	if performanceTrace {
+		ctx = context.WithValue(ctx, finalizeTraceKey{}, token.Allocation)
+	}
 	return s.operationalTransactionAt(ctx, q, token.Owner, token.Runtime)
 }
 
