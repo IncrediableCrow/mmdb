@@ -69,6 +69,9 @@ const (
 	CompactionDeferred
 	FinalizeEvents
 	FinalizeGates
+	InsertEvents
+	CertificationSuffix
+	AppliedGrants
 )
 
 func counter(name, help, label, values string) family {
@@ -78,6 +81,9 @@ func counter(name, help, label, values string) family {
 const reserveResults = "budget local_busy pending_unknown boundary_occupied agreed_occupied reserved unknown authority unavailable other"
 
 var families = [...]family{
+	InsertEvents:         counter("insert_certification_total", "Backend INSERT proof boundaries, accepted means matching capture before Decide.", "result", "attempt fallback negative accepted mismatch"),
+	CertificationSuffix:  counter("certification_suffix_positions_total", "Positions in locally submitted certification checks.", "", ""),
+	AppliedGrants:        counter("finalization_grants_total", "New grants applied by this voter, including grants without a decision.", "", ""),
 	FinalizeEvents:       counter("finalize_events_total", "Local origin requests and leader scheduler events. Grants are observed at origin.", "event", "candidate call retry grant eligible selected competing repeated bypass cancelled fallback expired term_changed rejected"),
 	FinalizeGates:        counter("finalize_gate_total", "Leader eligibility gate transitions by bounded reason.", "reason", "admission_occupied insufficient_watermark insufficient_healthy_participants stale_execution ready_publication_occupied participant_draining membership_transition other"),
 	CompactionReasons:    counter("gcs_wal_compaction_errors_total", "Automatic WAL compaction calls that returned an error.", "reason", "append_inflight no_applied archive_pending no_progress append_full stale_snapshot installing validation snapshot archive_required inbox_full integrity enospc filesystem deadline cancelled other"),
@@ -86,8 +92,8 @@ var families = [...]family{
 	ReserveOne:           counter("reserve_domain_1_total", "Local reserve checks for domain one.", "result", reserveResults),
 	ReserveTwo:           counter("reserve_domain_2_total", "Local reserve checks for domain two.", "result", reserveResults),
 	DomainTransitions:    counter("execution_transitions_total", "Origin adapter execution boundaries, not proof of client receipt.", "phase", "permission_sent sql_observed finalize decision_pending post_lock revoke"),
-	BackendEvents:        counter("backend_events_total", "Received backend boundaries. Begin counts frontend entries, ack is IPC evidence only.", "event", "begin step ack error"),
-	BackendErrors:        counter("backend_errors_total", "Managed errors observed at the PostgreSQL log hook.", "sqlstate", "57P03 55P03 40001 40003 08006 57P01 57014 55000 other"),
+	BackendEvents:        counter("backend_events_total", "Received backend boundaries. Begin counts frontend entries, ack is IPC evidence only.", "event", "begin step ack error insert"),
+	BackendErrors:        counter("backend_errors_total", "Managed errors observed at the PostgreSQL log hook.", "sqlstate", "57P03 55P03 40001 40003 08006 57P01 57014 55000 23505 23502 0A000 other"),
 	BackendStageFailures: counter("backend_stage_failures_total", "Managed backend errors by last observed stage.", "stage", BackendStages),
 	BackendRefusals:      counter("backend_refusals_total", "Observed 57P03 by backend check.", "stage", BackendStages),
 	BackendLoss:          counter("backend_event_losses_total", "Reported earlier send failures or invalid local events. Lower bound.", "cause", "send invalid consumer"),
@@ -306,7 +312,7 @@ func (r *Recorder) Diagnostic() Diagnostic {
 	for key, value := range values {
 		result.Values[key] = value.value
 	}
-	for _, metric := range []Metric{BackendEvents, BackendErrors, BackendRefusals, BackendLoss, FinalizationFailures, QueueEvents, ReserveOne, ReserveTwo, DomainTransitions, AdmissionRefusals, CompactionReasons, CompactionDeferred, FinalizeEvents, FinalizeGates} {
+	for _, metric := range []Metric{BackendEvents, BackendErrors, BackendRefusals, BackendLoss, FinalizationFailures, QueueEvents, ReserveOne, ReserveTwo, DomainTransitions, AdmissionRefusals, CompactionReasons, CompactionDeferred, FinalizeEvents, FinalizeGates, InsertEvents, Certification, CertificationDependencies, CertificationConflicts, AppliedDecisions} {
 		for i, label := range families[metric].values {
 			result.Values["mmdb_"+families[metric].name+"."+label] = float64(r.data[metric][i].count.Load())
 		}

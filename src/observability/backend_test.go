@@ -25,3 +25,20 @@ func TestBackendBoundaries(t *testing.T) {
 		t.Fatal("диагностика")
 	}
 }
+
+func TestInsertEvidence(t *testing.T) {
+	r := New()
+	const ids = " 00000 123 11 22 3 0 0 0 0 0 0 0 0 1500 1000 0"
+	for _, reason := range []string{"attempt", "fallback", "negative", "accepted", "mismatch"} {
+		e, ok := r.Backend("1 insert executor " + reason + ids)
+		if !ok || e.Insert != reason || r.Diagnostic().Values["mmdb_insert_certification_total."+reason] != 1 {
+			t.Fatal(reason)
+		}
+	}
+	if _, ok := r.Backend("1 insert executor user_input" + ids); ok || strings.Contains(string(r.render()), "user_input") {
+		t.Fatal("произвольная метка")
+	}
+	if !strings.Contains(string(r.render()), "mmdb_transaction_stage_duration_seconds_count{stage=\"executor\"} 0") {
+		t.Fatal("события INSERT изменили число интервалов")
+	}
+}

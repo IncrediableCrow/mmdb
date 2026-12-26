@@ -129,6 +129,7 @@ func (s *transactionState) certifySplitFloor(id Identity, r transactionRecord, q
 	r.FullTransactionID = q.FullTransactionID
 	var conflict writeset.ConflictClass
 	if metrics != nil {
+		metrics.Add(observability.CertificationSuffix, "", uint64(len(suffix)))
 		for _, dep := range q.ReadDependencies {
 			shape := "exact_key"
 			if dep.WholeRelation {

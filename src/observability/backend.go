@@ -12,6 +12,7 @@ const BackendStages = "frontend admission_ipc permission exact_snapshot guard_mi
 // BackendEvent содержит только границы исполнения и численные идентификаторы.
 // Значения до получения соответствующего доказательства не заполняются.
 type BackendEvent struct {
+	Insert                                                                string `json:"Insert,omitempty"`
 	Event, Stage, SQLState                                                string
 	PID, Postmaster, BackendStart, Attempt                                uint64
 	Allocation, Runtime, Domain, Floor, XID, Grant, Predecessor, Position uint64
@@ -39,9 +40,16 @@ func (r *Recorder) Backend(frame string) (BackendEvent, bool) {
 	if e.PID == 0 || e.Attempt == 0 || e.StageUS > e.ElapsedUS || e.ElapsedUS > 1<<52 {
 		return invalid()
 	}
+	if e.Event == "insert" {
+		if !slices.Contains(families[InsertEvents].values, fields[3]) || e.SQLState != "00000" {
+			return invalid()
+		}
+		e.Insert = fields[3]
+		r.Add(InsertEvents, e.Insert, 1)
+	}
 	r.Add(BackendEvents, e.Event, 1)
 	r.Add(BackendLoss, "send", e.Lost)
-	if e.Event != "begin" {
+	if e.Event != "begin" && e.Event != "insert" {
 		r.Observe(e.Stage, time.Duration(e.StageUS)*time.Microsecond)
 	}
 	if e.Event == "error" {

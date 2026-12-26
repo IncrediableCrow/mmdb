@@ -515,6 +515,9 @@ func applyWorker(ctx context.Context, m *machine, before func(context.Context), 
 						}
 						metrics.Add(observability.ReadinessTransitions, label, 1)
 					}
+					if current := m.transactions.active; current != "" && current != priorActive && m.transactions.records[current].Grant.Index == entry.GetIndex() {
+						metrics.Add(observability.AppliedGrants, "", 1)
+					}
 					timing.observe(metrics, m.transactions, priorGrant, priorRelease)
 					if slots := m.transactions.executionPermissions[m.identity.Member]; slots != priorSlots || priorRelease < m.transactions.floor {
 						var released uint64

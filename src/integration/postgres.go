@@ -98,6 +98,15 @@ func (c Config) startPG(ctx context.Context, m Member, online bool) error {
 		settings += " -c mmdb.read_trial=on"
 	}
 	if online && execution {
+		switch os.Getenv("MMDB_INSERT_CERTIFICATION") {
+		case "", "relation":
+		case "point":
+			if os.Getenv("MMDB_P123_PENDING") != "1" {
+				settings += " -c mmdb.point_insert=on"
+			}
+		default:
+			return errors.New("неверный MMDB_INSERT_CERTIFICATION")
+		}
 		settings += " -c mmdb.p122a_exact=on -c mmdb.p122d_execution=on -c mmdb.p122e_commit=on"
 	}
 	if online {

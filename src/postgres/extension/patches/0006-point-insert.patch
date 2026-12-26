@@ -1,0 +1,163 @@
+--- a/execution_trial.h
++++ b/execution_trial.h
+@@ -216,0 +217,7 @@
++#include "catalog/pg_opclass_d.h"
++#include "utils/lsyscache.h"
++
++static bool point_insert_enabled;
++
++/* Проверяем исполняемый план после обычных ограничений SQL и registry.
++ * У Result нет дочернего чтения. Значения параметров принадлежат этому Bind. */
+@@ -218 +225,110 @@
+-p122d_snapshot(QueryDesc *query)
++point_insert_key(QueryDesc *query, Index target, Oid primary, int64 *key)
++{
++	PlannedStmt *stmt = query->plannedstmt;
++	Plan *root = stmt->planTree;
++	ModifyTable *modify;
++	Plan *input;
++	int column = 0;
++	int tables = 0;
++
++	if (!target || !OidIsValid(primary) || stmt->commandType != CMD_INSERT ||
++		stmt->hasReturning || stmt->hasModifyingCTE || stmt->subplans || stmt->rowMarks ||
++		!root || !IsA(root, ModifyTable) || root->qual || root->initPlan ||
++		root->targetlist || innerPlan(root) || root->parallel_aware)
++		return false;
++	modify = (ModifyTable *) root;
++	if (modify->operation != CMD_INSERT || modify->nominalRelation != target ||
++		list_length(modify->resultRelations) != 1 || linitial_int(modify->resultRelations) != target ||
++		modify->onConflictAction != ONCONFLICT_NONE || modify->returningLists ||
++		modify->withCheckOptionLists || modify->rowMarks ||
++		get_index_column_opclass(primary, 1) != INT8_BTREE_OPS_OID)
++		return false;
++	foreach_ptr(RangeTblEntry, rte, stmt->rtable)
++	{
++		if (rte->rtekind == RTE_RELATION)
++			tables++;
++		else if (rte->rtekind != RTE_RESULT)
++			return false;
++	}
++	input = outerPlan(root);
++	if (tables != 1 || !input || !IsA(input, Result) || outerPlan(input) ||
++		innerPlan(input) || input->qual || input->initPlan || input->parallel_aware ||
++		((Result *) input)->resconstantqual || list_length(input->targetlist) != lengthof(p6_columns))
++		return false;
++	foreach_ptr(TargetEntry, entry, input->targetlist)
++	{
++		Expr *expr = entry->expr;
++		Oid type = p6_columns[column].type;
++		Datum value;
++		bool null;
++
++		column++;
++		if (entry->resjunk || entry->resno != column || !expr)
++			return false;
++		if (IsA(expr, Const))
++		{
++			Const *literal = (Const *) expr;
++
++			if (literal->consttype != type)
++				return false;
++			null = literal->constisnull;
++			value = literal->constvalue;
++		}
++		else if (IsA(expr, Param))
++		{
++			Param *param = (Param *) expr;
++			ParamListInfo params = query->params;
++			ParamExternData *bound;
++
++			if (param->paramkind != PARAM_EXTERN || param->paramtype != type ||
++				!params || params->paramFetch || param->paramid < 1 ||
++				param->paramid > params->numParams)
++				return false;
++			bound = &params->params[param->paramid - 1];
++			if (bound->ptype != type)
++				return false;
++			null = bound->isnull;
++			value = bound->value;
++		}
++		else
++			return false;
++		if (null && p6_columns[column - 1].required)
++			return false;
++		if (column == 1)
++			*key = DatumGetInt64(value);
++	}
++	return true;
++}
++
++/* Читаем начало ровно той операции MWS/1, которую добавил row hook.
++ * relation, schema digest, INSERT, признак NOT NULL, bigint в сетевом порядке. */
++static bool
++point_insert_matches(P6WriteSet *collector, size_t offset, int64 key)
++{
++	const uint8 *op = collector->bytes + offset;
++	const size_t kind = 1 + PG_SHA256_DIGEST_LENGTH;
++
++	if (collector->used < offset + kind + 2 + sizeof(uint64) ||
++		op[0] != 1 || op[kind] != 1 || op[kind + 1] != 1)
++		return false;
++	for (int i = 0; i < 8; i++)
++		if (op[kind + 2 + i] != (uint8) ((uint64) key >> (56 - i * 8)))
++			return false;
++	return true;
++}
++
++/* События не прерывают измерение текущей стадии. */
++static void
++point_insert_event(const char *reason)
++{
++	if (diag.active)
++	{
++		uint64 last = diag.last;
++
++		diag_emit("insert", reason, "00000");
++		diag.last = last;
++	}
++}
++
++static bool
++p122d_snapshot(QueryDesc *query, bool *point_insert, int64 *insert_key)
+@@ -282,0 +399,8 @@
++	if (p122e_commit && query->operation == CMD_INSERT && point_insert_enabled)
++	{
++		*point_insert = relations == 1 && point_insert_key(query, accounts, primary, insert_key);
++		point = *point_insert;
++		if (point)
++			key = *insert_key;
++		point_insert_event(point ? "attempt" : "fallback");
++	}
+@@ -318,0 +443,2 @@
++	if (verified && *point_insert)
++		point_insert_event("negative");
+--- a/transparent_trial.h
++++ b/transparent_trial.h
+@@ -495,0 +496,3 @@
++		bool point_insert = false;
++		int64 insert_key = 0;
++
+@@ -500 +503 @@
+-		if (!(p122d_fd >= 0 ? p122d_snapshot(query) : p122b_snapshot_authority(query->snapshot)))
++		if (!(p122d_fd >= 0 ? p122d_snapshot(query, &point_insert, &insert_key) : p122b_snapshot_authority(query->snapshot)))
+@@ -511,0 +515 @@
++			size_t offset = collector->used;
+@@ -527,0 +532,12 @@
++			if (point_insert)
++			{
++				if (writeset != collector || collector->count != captured + 1 ||
++					query->estate->es_processed != 1 ||
++					!FullTransactionIdEquals(collector->xid, transaction.xid) ||
++					!point_insert_matches(collector, offset, insert_key))
++				{
++					point_insert_event("mismatch");
++					p6_reject("ключ INSERT не подтверждён операцией MWS");
++				}
++				point_insert_event("accepted");
++			}
+--- a/transaction_adapter.h
++++ b/transaction_adapter.h
+@@ -775,0 +776,2 @@
++  DefineCustomBoolVariable("mmdb.point_insert", "Точечная зависимость INSERT.", NULL,
++    &point_insert_enabled, false, PGC_POSTMASTER, 0, NULL, NULL, NULL);

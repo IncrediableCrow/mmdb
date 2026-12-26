@@ -75,3 +75,47 @@ func TestCertification(t *testing.T) {
 		})
 	}
 }
+
+func TestPointInsertFullHistory(t *testing.T) {
+	insert := func(id, seq uint64) ReleasedPosition {
+		r := certificationInsert(id, 3)
+		offset := 111 + len(r.Binding.Generation)
+		r.Bytes[offset] = 1
+		copy(r.Bytes[offset+1:], schema[1][:])
+		r.Digest = sha256.Sum256(r.Bytes)
+		r.Sequence = seq
+		return r
+	}
+	candidate := insert(101, 0)
+	negative := ReadDependency{Relation: 1, ID: 101, Cut: 3}
+	other := insert(102, 4)
+	whole := ReadDependency{Relation: 1, WholeRelation: true, Cut: 3}
+	aux := certificationInsert(101, 3)
+	aux.Sequence = 4
+	deleted := insert(101, 5)
+	deleted.Bytes[144+len(deleted.Binding.Generation)] = 3
+	deleted.Digest = sha256.Sum256(deleted.Bytes)
+	gap := insert(100, 6)
+	for _, tc := range []struct {
+		name    string
+		reads   []ReadDependency
+		entries []ReleasedPosition
+		want    error
+		class   ConflictClass
+	}{
+		{"independent", []ReadDependency{negative}, []ReleasedPosition{other, insert(103, 5)}, nil, ""},
+		{"same id other relation", []ReadDependency{negative}, []ReleasedPosition{aux}, nil, ""},
+		{"earlier predicate", []ReadDependency{whole, negative}, []ReleasedPosition{other}, ErrCertificationConflict, "relation_read"},
+		{"negative ABA", []ReadDependency{negative}, []ReleasedPosition{insert(101, 4), deleted, gap}, ErrCertificationConflict, "exact_read"},
+		{"missing position", []ReadDependency{negative}, []ReleasedPosition{other, gap}, ErrCertificationEvidence, ""},
+		{"write defense", []ReadDependency{{Relation: 1, ID: 103, Cut: 3}}, []ReleasedPosition{insert(101, 4)}, ErrCertificationConflict, "write_write"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var reason ConflictClass
+			err := CertifyObserved(candidate.Bytes, candidate.Digest, candidate.Binding, 3+uint64(len(tc.entries)), tc.reads, tc.entries, &reason)
+			if !errors.Is(err, tc.want) || reason != tc.class {
+				t.Fatalf("результат %v, причина %q", err, reason)
+			}
+		})
+	}
+}
