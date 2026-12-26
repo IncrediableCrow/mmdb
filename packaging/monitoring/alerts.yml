@@ -90,3 +90,13 @@ groups:
         expr: sum by (instance,reason) (increase(mmdb_gcs_wal_compaction_errors_total{reason!~"append_inflight|append_full|no_progress|installing|archive_pending|no_applied|stale_snapshot"}[5m])) > 0
         annotations:
           summary: Ошибка локальной compaction WAL. Проверьте причину, свободное место и журнал контроллера
+      - alert: FinalizeProgressAbsent
+        expr: increase(mmdb_finalize_events_total{event="candidate"}[5m]) > 0 and on(instance, job) increase(mmdb_finalize_events_total{event="grant"}[5m]) == 0
+        for: 2m
+        annotations:
+          summary: Есть запросы FINALIZE без выдач на origin. Проверьте READY, RELEASE и очередь лидера
+      - alert: FinalizeCoordinationFallback
+        expr: increase(mmdb_finalize_events_total{event="fallback"}[5m]) > 0
+        for: 1m
+        annotations:
+          summary: Не получена подсказка лидера. Проверьте срок Raft, доступность peer mTLS и режимы участников

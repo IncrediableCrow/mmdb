@@ -751,6 +751,94 @@
           "legendFormat": "{{instance}} deferred {{reason}}"
         }
       ]
+    },
+    {
+      "type": "timeseries",
+      "title": "FINALIZE — кандидаты, выдачи и повторы",
+      "id": 23,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 98,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(mmdb_finalize_events_total{event=~\"candidate|grant|retry|rejected\"}[5m])",
+          "legendFormat": "{{instance}} {{event}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "FINALIZE — очередь лидера",
+      "id": 24,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 98,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "mmdb_finalize_queue_depth",
+          "legendFormat": "{{instance}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "FINALIZE — ожидание выбора и передачи, p95",
+      "id": 25,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 106,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95,sum by (instance,stage,le) (rate(mmdb_transaction_stage_duration_seconds_bucket{stage=~\"finalize_scheduler|finalize_hint|finalize_forwarded\"}[5m])))",
+          "legendFormat": "{{instance}} {{stage}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "FINALIZE — ограничения при выборе",
+      "id": 26,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 106,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(mmdb_finalize_gate_total[5m])",
+          "legendFormat": "{{instance}} {{reason}}"
+        }
+      ]
     }
   ]
 }
