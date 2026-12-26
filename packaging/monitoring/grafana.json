@@ -839,6 +839,50 @@
           "legendFormat": "{{instance}} {{reason}}"
         }
       ]
+    },
+    {
+      "type": "timeseries",
+      "title": "INSERT — доказательство ключа",
+      "id": 27,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 114,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(mmdb_insert_certification_total[5m])",
+          "legendFormat": "{{instance}} {{result}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Доля решений на применённый GRANT",
+      "id": 28,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 114,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(mmdb_transaction_decisions_total[5m]) / ignoring(decision) group_left (rate(mmdb_finalization_grants_total[5m]) > 0)",
+          "legendFormat": "{{instance}} {{decision}}"
+        }
+      ]
     }
   ]
 }

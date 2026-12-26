@@ -100,3 +100,7 @@ groups:
         for: 1m
         annotations:
           summary: Не получена подсказка лидера. Проверьте срок Raft, доступность peer mTLS и режимы участников
+      - alert: InsertKeyMismatch
+        expr: increase(mmdb_insert_certification_total{result="mismatch"}[5m]) > 0
+        annotations:
+          summary: Ключ INSERT не совпал с захваченным MWS. Сохраните диагностику и проверьте сборку расширения
