@@ -24,6 +24,8 @@ const probeIntent = "mmdb-p5-read-only-probe-v1"
 type Probe struct {
 	AdmissionCapacity       int
 	AdmissionPoll           bool
+	AdmissionMin            time.Duration
+	window                  budgetWindow
 	queue                   admissionQueue
 	Metrics                 *observability.Recorder
 	Logger                  *slog.Logger

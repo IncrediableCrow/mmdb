@@ -115,6 +115,7 @@ func (p *Probe) blocked(conn *net.UnixConn, node *gcs.Service, runtime uint64, c
 func (p *Probe) queuedReserve(ctx context.Context, conn *net.UnixConn, node *gcs.Service, token gcs.ExecutionToken, postmaster int64) (gcs.ExecutionToken, bool) {
 	var zero gcs.ExecutionToken
 	start := time.Now()
+	markAdmission(ctx, "queue", 0, 0, nil)
 	w := p.enqueue()
 	if w == nil {
 		p.Metrics.Add(observability.QueueEvents, "overflow", 1)
@@ -140,6 +141,7 @@ func (p *Probe) queuedReserve(ctx context.Context, conn *net.UnixConn, node *gcs
 		return zero, false
 	}
 head:
+	markAdmission(ctx, "head", 0, 0, nil)
 	check.Stop()
 	p.Metrics.Observe("queue_wait", time.Since(start))
 	first, last := "", ""
@@ -157,6 +159,10 @@ head:
 		if p.blocked(conn, node, token.Runtime, ctx) {
 			return zero, false
 		}
+		if budgetLeft(ctx, false) <= 0 {
+			p.executionRefusal(conn, "reserve_budget", nil)
+			return zero, false
+		}
 		var state gcs.ExecutionAdmissionState
 		var signal <-chan struct{}
 		var err error
@@ -172,6 +178,9 @@ head:
 			return zero, false
 		}
 		last = state.Reason
+		if t, _ := ctx.Value(admissionTraceKey{}).(*admissionTrace); t != nil {
+			t.ready = last
+		}
 		switch last {
 		case "", "delivery_pending", "readiness_pending", "readiness_below_release", "readiness_above_release", "execution_domains_full", "revoked_pending_closure":
 		default:
@@ -192,6 +201,9 @@ head:
 				}
 				token.Domain = i + 1
 				t := time.Now()
+				if b := attempt(ctx); b != nil {
+					b.start = t
+				}
 				allocation, e := p.reserveExecution(ctx, node, token, postmaster, true)
 				p.Metrics.Observe("reserve", time.Since(t))
 				if e == nil {
@@ -199,6 +211,12 @@ head:
 					return allocation, true
 				}
 				switch foundation.Classify(e) {
+				case foundation.Internal:
+					if e == context.DeadlineExceeded {
+						p.executionRefusal(conn, "admission_timeout", e)
+					}
+				case "reserve_budget":
+					p.executionRefusal(conn, "reserve_budget", nil)
 				case "execution_occupied":
 					continue
 				case "execution_unavailable":
@@ -208,6 +226,10 @@ head:
 					if p.Logger != nil {
 						p.Logger.Info("execution_ipc_failure", "backend_pid", adapterBackendPID(conn), "member", p.Origin.Member, "phase", "reserve", "error", e)
 					}
+				}
+				// Точный intent уже передан resolve. EXEC_READY не записывался.
+				if foundation.Classify(e) == foundation.UnknownCommandOutcome {
+					p.executionRefusal(conn, "reserve_unknown", e)
 				}
 				return zero, false
 			}
@@ -221,7 +243,7 @@ head:
 		if p.AdmissionPoll {
 			delay = 25 * time.Millisecond
 		}
-		timer := time.NewTimer(delay)
+		timer := time.NewTimer(min(delay, budgetLeft(ctx, false)))
 		select {
 		case <-ctx.Done():
 		case <-signal:

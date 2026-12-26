@@ -323,12 +323,23 @@ func (m *machine) applyOperationalTransition(id Identity, index, allocation, run
 	}
 }
 
+type executionTraceKey struct{}
+
+// WithExecutionTrace связывает попытку с командой только в локальном журнале.
+func WithExecutionTrace(ctx context.Context, pid int) context.Context {
+	return context.WithValue(ctx, executionTraceKey{}, pid)
+}
 func (s *Service) atomicRetry(ctx context.Context, req atomicRetryRequest) (Result, error) {
 	body, err := json.Marshal(req)
 	if err != nil {
 		return Result{}, err
 	}
 	cmd := s.txCommand(CommandID(fmt.Sprintf("atomic-retry-%x", sha256.Sum256(body))), atomicRetryCommand, string(body))
+	if req.Execution != 0 && s.config.Logger != nil {
+		if pid, ok := ctx.Value(executionTraceKey{}).(int); ok {
+			s.config.Logger.Info("execution_command", "pid", pid, "phase", req.Phase, "id", cmd.ID)
+		}
+	}
 	res, err := s.awaitTransaction(ctx, cmd)
 	if err == nil && res.Rejection != "" {
 		err = foundation.Wrap(foundation.Kind(res.Rejection), "gcs.atomic_retry", nil)

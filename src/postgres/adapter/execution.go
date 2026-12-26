@@ -183,7 +183,9 @@ func (p *Probe) reserveExecution(ctx context.Context, node *gcs.Service, token g
 			gate.Store(0)
 		}
 	}()
+	markAdmission(ctx, "boundary", token.Domain, 0, nil)
 	previous, err := node.ExecutionDomainBoundary(ctx, token.Owner, token.Domain)
+	markAdmission(ctx, "boundary_done", 0, 0, err)
 	if err != nil {
 		result = "other"
 		if foundation.Classify(err) == "execution_occupied" {
@@ -191,7 +193,13 @@ func (p *Probe) reserveExecution(ctx context.Context, node *gcs.Service, token g
 		}
 		return gcs.ExecutionToken{}, err
 	}
+	if budgetLeft(ctx, false) <= 0 {
+		result = "budget"
+		return gcs.ExecutionToken{}, foundation.Wrap("reserve_budget", "adapter.reserve", nil)
+	}
+	markAdmission(ctx, "reserve", 0, 0, nil)
 	allocated, err := node.ReserveExecutionAt(ctx, token, previous, postmaster)
+	markAdmission(ctx, "reserve_done", 0, allocated.Allocation, err)
 	result = "reserved"
 	if err != nil {
 		switch foundation.Classify(err) {
@@ -309,6 +317,10 @@ func (p *Probe) serveExecution(ctx context.Context, conn *net.UnixConn, reader *
 		return
 	}
 	queued := split && p.AdmissionCapacity > 0
+	if split {
+		admit = p.tracedOpen(admit, node, conn)
+
+	}
 	if split && !queued && !p.awaitExecutionAdmission(admit, conn, node, runtime) {
 		return
 	}
@@ -327,6 +339,7 @@ func (p *Probe) serveExecution(ctx context.Context, conn *net.UnixConn, reader *
 		return
 	}
 	if queued {
+		admit = p.budgetContext(admit, node)
 		var ok bool
 		token, ok = p.queuedReserve(admit, conn, node, token, postmaster)
 		if !ok {
@@ -367,9 +380,18 @@ func (p *Probe) serveExecution(ctx context.Context, conn *net.UnixConn, reader *
 			return
 		}
 	}
+	if queued && budgetLeft(admit, true) <= 0 {
+		p.rememberExecutionClosure(token)
+		p.executionRefusal(conn, "execute_budget", nil)
+		return
+	}
 	scope := gcs.TransactionScope{Database: fields[2], Principal: fields[3]}
 	captureID := gcs.ExecutionCaptureID(p.OriginTrialCluster, scope, token)
+	markAdmission(admit, "execute", token.Domain, token.Allocation, nil)
+	execStart := time.Now()
 	floor, err := node.ExecutePermission(admit, token)
+	p.Metrics.Observe("execute_permission", time.Since(execStart))
+	markAdmission(admit, "execute_done", 0, 0, err)
 	if err != nil {
 		if split {
 			// До отправки EXEC_READY backend не мог начать исполнение.
@@ -378,6 +400,14 @@ func (p *Probe) serveExecution(ctx context.Context, conn *net.UnixConn, reader *
 			if p.Logger != nil {
 				p.Logger.Info("execution_ipc_failure", "backend_pid", adapterBackendPID(conn), "member", p.Origin.Member, "phase", "execute",
 					"allocation", token.Allocation, "cleanup_queued", true, "error", err)
+			}
+			if queued {
+				switch foundation.Classify(err) {
+				case foundation.UnknownCommandOutcome:
+					p.executionRefusal(conn, "execute_unknown", err)
+				case "execution_unavailable":
+					p.executionRefusal(conn, "execute_unavailable", err)
+				}
 			}
 		}
 		return
@@ -389,6 +419,9 @@ func (p *Probe) serveExecution(ctx context.Context, conn *net.UnixConn, reader *
 	p.observeP123Reuse(admit, node, token)
 	backend, tracked := p.trackExecution(conn, token)
 	if !tracked {
+		if queued {
+			p.executionRefusal(conn, "revoke_drain", nil)
+		}
 		// Permission ещё неизвестно backend. Пользовательских effects нет.
 		if split {
 			p.rememberExecutionClosure(token)
@@ -409,6 +442,10 @@ func (p *Probe) serveExecution(ctx context.Context, conn *net.UnixConn, reader *
 		}
 		return
 	}
+	if b := attempt(admit); b != nil && p.AdmissionMin < 0 && node.Status().Term == b.term {
+		p.window.estimate(b.term, time.Since(b.start))
+	}
+	markAdmission(admit, "sent", 0, 0, nil)
 	p.Metrics.Add(observability.DomainTransitions, "permission_sent", 1)
 	if p.Logger != nil {
 		p.Logger.Info("execution_permission_issued", "member", token.Owner.Member, "domain", token.Domain,

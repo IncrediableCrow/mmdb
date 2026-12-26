@@ -312,6 +312,11 @@ func (s *Service) submit(ctx context.Context, command Command) (_ Receipt, resul
 			}
 			s.metrics.Add(observability.Proposals, route, 1)
 		}
+		if pid, ok := ctx.Value(executionTraceKey{}).(int); ok && s.config.Logger != nil {
+			if d, bounded := ctx.Deadline(); bounded {
+				s.config.Logger.Info("execution_proposed", "pid", pid, "id", command.ID, "remaining_us", time.Until(d).Microseconds(), "forwarded", forward, "term", raw.GetTerm())
+			}
+		}
 		tracePerformanceCommand(s.config.Logger, "proposed", command, 0, len(data), "")
 		l.pending[command.ID] = command
 		return Receipt{command.ID}, nil

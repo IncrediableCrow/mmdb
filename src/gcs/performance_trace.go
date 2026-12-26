@@ -18,6 +18,7 @@ func tracePerformanceCommand(log *slog.Logger, stage string, cmd Command, index 
 	var transaction string
 	var allocation, slot uint64
 	var owner uint64
+	var execution uint8
 	if cmd.Type == atomicRetryCommand {
 		req, err := decodeAtomicRetry(cmd.Value)
 		if err != nil {
@@ -25,6 +26,7 @@ func tracePerformanceCommand(log *slog.Logger, stage string, cmd Command, index 
 		}
 		phase, slot, owner = req.Phase, req.Slot, uint64(req.Owner.Member)
 		if req.Execution != 0 {
+			execution = req.Execution
 			allocation = req.Slot
 		}
 		if req.Admission != "" {
@@ -45,7 +47,7 @@ func tracePerformanceCommand(log *slog.Logger, stage string, cmd Command, index 
 	}
 	log.Info("p12_command", "stage", stage, "id", cmd.ID, "type", cmd.Type, "index", index,
 		"operation", operation, "transaction", transaction, "phase", phase, "allocation", allocation,
-		"owner", owner, "slot", slot, "bytes", size, "rejection", rejection)
+		"execution", execution, "owner", owner, "slot", slot, "bytes", size, "rejection", rejection)
 }
 
 // Место вызова различает барьеры клиента, apply и фоновых задач.
