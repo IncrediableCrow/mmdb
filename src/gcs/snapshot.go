@@ -347,15 +347,22 @@ func (s *Service) compact(ctx context.Context, activateState bool) error {
 		return foundation.Wrap(foundation.UnsupportedCapability, "gcs.compact", nil)
 	}
 	job, err := call(s, ctx, false, func(l *loop) (*compactJob, error) {
-		if l.applied == 0 || l.installing || l.inflight != 0 || l.transactions.projectedArchive != nil && l.transactions.archiveRetirementIndex == 0 {
-			return nil, unavailable()
+		switch {
+		case l.applied == 0:
+			return nil, compactBlocked("no_applied")
+		case l.installing:
+			return nil, compactBlocked("installing")
+		case l.inflight != 0:
+			return nil, compactBlocked("append_inflight")
+		case l.transactions.projectedArchive != nil && l.transactions.archiveRetirementIndex == 0:
+			return nil, compactBlocked("archive_pending")
 		}
 		snapshot, err := l.storage.Snapshot()
 		if err != nil {
 			return nil, err
 		}
 		if l.applied <= snapshot.GetMetadata().GetIndex() {
-			return nil, unavailable()
+			return nil, compactBlocked("no_progress")
 		}
 		term, err := l.storage.Term(l.applied)
 		if err != nil {
@@ -411,8 +418,13 @@ func (s *Service) compact(ctx context.Context, activateState bool) error {
 			if err != nil {
 				return struct{}{}, err
 			}
-			if l.installing || l.inflight >= appendLimit || current.GetMetadata().GetIndex() >= job.index {
-				return struct{}{}, unavailable()
+			switch {
+			case l.installing:
+				return struct{}{}, compactBlocked("installing")
+			case l.inflight >= appendLimit:
+				return struct{}{}, compactBlocked("append_full")
+			case current.GetMetadata().GetIndex() >= job.index:
+				return struct{}{}, compactBlocked("stale_snapshot")
 			}
 			l.submitAppend(appendJob{compact: job})
 			return struct{}{}, nil
@@ -429,4 +441,8 @@ func (s *Service) compact(ctx context.Context, activateState bool) error {
 	case <-s.ctx.Done():
 		return unavailable()
 	}
+}
+
+func compactBlocked(reason string) error {
+	return foundation.Wrap(foundation.TemporaryUnavailable, "gcs.compact."+reason, unavailable())
 }
