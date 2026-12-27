@@ -81,3 +81,32 @@ func (l *loop) traceFinalizeArrival(c Command) {
 	ready := t.readiness[a.Owner.Member]
 	l.service.config.Logger.Info("finalize_arrival", "id", c.ID, "origin", a.Owner.Member, "allocation", a.Allocation, "domain", a.Domain, "runtime", a.Runtime, "epoch", a.Owner.Epoch, "xid", q.FullTransactionID, "floor", slot.Floor, "ready", ready.Ready, "watermark", ready.Watermark, "release", t.floor, "live", live, "active", t.records[t.active].Grant.Index, "maintenance", t.maintenance != nil, "gate", l.finalizeGate(a), "applied", l.applied, "term", l.service.Status().Term)
 }
+
+func consensusKind(c Command) string {
+	if c.Type == readBarrier {
+		return "barrier"
+	}
+	if c.Type == atomicRetryCommand {
+		req, err := decodeAtomicRetry(c.Value)
+		if err != nil {
+			return "other"
+		}
+		if req.Execution != 0 {
+			switch req.Phase {
+			case "reserve", "execute", "close":
+				return "domain_" + req.Phase
+			}
+		} else if req.Phase == "reserve" || req.Phase == "close" {
+			return "retry_" + req.Phase
+		} else if req.Phase == "execute" {
+			q, err := decodeTransaction(req.Admission)
+			if err == nil {
+				switch string(q.Operation) {
+				case "register-admit-v1", "decision", "receipt", "release", "readiness":
+					return string(q.Operation)
+				}
+			}
+		}
+	}
+	return "other"
+}

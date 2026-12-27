@@ -26,10 +26,11 @@ type Identity struct {
 }
 
 type Config struct {
-	VariantBTrial         bool
-	ExecutionTrial        bool
-	OperationalTrial      bool
-	ReleaseFreshnessTrial bool
+	VariantBTrial                  bool
+	ExecutionTrial                 bool
+	LeaderReadIndex, SingleClosure bool
+	OperationalTrial               bool
+	ReleaseFreshnessTrial          bool
 	Identity
 	Bootstrap bool
 	// Fixture разрешает только явный локальный эксперимент P2.

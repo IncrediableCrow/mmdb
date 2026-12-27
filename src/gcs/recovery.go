@@ -273,7 +273,7 @@ func (s *Service) readClientAuthority(ctx context.Context, cluster protocol.Clus
 		return ReadAuthority{}, foundation.Wrap(foundation.UnsupportedCapability, "gcs.client_read", nil)
 	}
 	runtime := s.OperationalRuntime(origin)
-	if err := s.transactionBarrier(ctx); err != nil {
+	if err := s.dataBarrier(ctx, "read_authority"); err != nil {
 		return ReadAuthority{}, err
 	}
 	return call(s, ctx, false, func(l *loop) (ReadAuthority, error) {

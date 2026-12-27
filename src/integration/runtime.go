@@ -157,6 +157,17 @@ func (r *cluster) startGCS(m *memberRuntime) error {
 	}
 	raftDir := r.c.memberPath(m.spec, "raft")
 	cfg := gcs.Config{Identity: r.c.id(m.spec), VariantBTrial: r.executionTrial && os.Getenv("MMDB_P123_PENDING") == "1", ExecutionTrial: r.executionTrial, OperationalTrial: r.c.Dynamic && os.Getenv("MMDB_ATOMIC_AUTO_TRIAL") == "1", ReleaseFreshnessTrial: r.c.Dynamic && os.Getenv("MMDB_RELEASE_FRESHNESS_TRIAL") == "1", StorageTrial: true, ForwardTransactions: r.c.Node != nil, TransactionTimeout: r.c.timeout(), Logger: r.log}
+	switch os.Getenv("MMDB_CONSENSUS_MODE") {
+	case "", "legacy":
+	case "index":
+		cfg.LeaderReadIndex = true
+	case "closure":
+		cfg.SingleClosure = true
+	case "both":
+		cfg.LeaderReadIndex, cfg.SingleClosure = true, true
+	default:
+		return fmt.Errorf("неверный MMDB_CONSENSUS_MODE")
+	}
 	var s *storage.Store
 	var err error
 	var reclaimDerived func()

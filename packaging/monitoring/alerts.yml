@@ -104,3 +104,8 @@ groups:
         expr: increase(mmdb_insert_certification_total{result="mismatch"}[5m]) > 0
         annotations:
           summary: Ключ INSERT не совпал с захваченным MWS. Сохраните диагностику и проверьте сборку расширения
+      - alert: UnconfirmedReadIndex
+        expr: increase(mmdb_consensus_events_total{event="index_unknown"}[5m]) > 2
+        for: 1m
+        annotations:
+          summary: Проверьте кворум, выборы и отставание применения Raft

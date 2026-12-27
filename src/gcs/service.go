@@ -311,6 +311,7 @@ func (s *Service) submit(ctx context.Context, command Command) (_ Receipt, resul
 				route = "forwarded"
 			}
 			s.metrics.Add(observability.Proposals, route, 1)
+			s.metrics.Add(observability.ProposalKinds, consensusKind(command), 1)
 		}
 		if pid, ok := ctx.Value(executionTraceKey{}).(int); ok && s.config.Logger != nil {
 			if d, bounded := ctx.Deadline(); bounded {

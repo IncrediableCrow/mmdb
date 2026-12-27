@@ -72,6 +72,9 @@ const (
 	InsertEvents
 	CertificationSuffix
 	AppliedGrants
+	ConsensusEvents
+	ProposalKinds
+	AppliedKinds
 )
 
 func counter(name, help, label, values string) family {
@@ -98,6 +101,9 @@ var families = [...]family{
 	BackendRefusals:      counter("backend_refusals_total", "Observed 57P03 by backend check.", "stage", BackendStages),
 	BackendLoss:          counter("backend_event_losses_total", "Reported earlier send failures or invalid local events. Lower bound.", "cause", "send invalid consumer"),
 	ReadinessTransitions: counter("applied_readiness_transitions_total", "Local member readiness at the applied RELEASE floor, including replay.", "to", "ready behind"),
+	ConsensusEvents:      counter("consensus_events_total", "Local authority calls, ReadIndex outcomes and suppressed concurrent close attempts.", "event", "read_authority apply_authority index_success index_unknown duplicate_close"),
+	ProposalKinds:        counter("consensus_proposals_total", "Local Raft proposal submissions by operation.", "kind", consensusKinds),
+	AppliedKinds:         counter("consensus_applied_total", "Applied records per replica including rejected commands.", "kind", consensusKinds),
 	Barriers:             counter("transaction_barriers_total", "Calls of the explicit transaction barrier on this service.", "", ""),
 	FinalizationFailures: counter("finalization_failures_total", "Failed origin FINALIZE requests by cause.", "reason", "no_leader insufficient_watermark insufficient_healthy_participants stale_retry stale_state stale_execution unknown_command_outcome admission_occupied ready_publication_occupied pending_predecessor_unproven pending_capacity pending_frontier_changed pending_origin_occupied timeout other"),
 	AdmissionAttempts:    counter("admission_attempts_total", "Authenticated split-floor execution opens on this origin.", "", ""),
@@ -105,7 +111,7 @@ var families = [...]family{
 		"no_leader runtime_pending revoke_drain reserve_readiness_changed reserve_domains_changed runtime_changed retention_hard retention_soft maintenance_authority origin_changed delivery_pending readiness_pending readiness_below_release readiness_above_release execution_domains_full revoked_pending_closure waiter_occupied queue_full reserve_budget execute_budget reserve_unknown execute_unknown execute_unavailable admission_timeout admission_observation timeout other"),
 	Unknown:                   counter("transaction_unknown_total", "Server-observed UNKNOWN and uncertain IPC delivery.", "stage", "reserve grant decision_authority decision_lookup decision_reply completion ipc_response other"),
 	Completion:                counter("transaction_completion_total", "Original ACK evidence and Unix IPC write outcomes on this origin.", "result", "evidence written write_failed"),
-	Stages:                    {"transaction_stage_duration_seconds", "Local intervals on observed execution and completion paths.", "stage", strings.Fields("finalize_scheduler finalize_forwarded finalize_hint admission admission_wait queue_wait domain_wait reserve_pending execute_permission domain_hold release_to_closure domain_reuse reserve grant execution decide decision_lookup ack_evidence ipc_response ordered_apply receipt release certification raft_submit wal_compaction retention raft_rpc transport_queue management_request recovery durable_authority observed_wal_flush grant_to_slot_exit decision_to_first_receipt decision_to_second_receipt second_receipt_to_release local_request forwarded_request " + BackendStages), true},
+	Stages:                    {"transaction_stage_duration_seconds", "Local intervals on observed execution and completion paths.", "stage", strings.Fields("data_barrier finalize_scheduler finalize_forwarded finalize_hint admission admission_wait queue_wait domain_wait reserve_pending execute_permission domain_hold release_to_closure domain_reuse reserve grant execution decide decision_lookup ack_evidence ipc_response ordered_apply receipt release certification raft_submit wal_compaction retention raft_rpc transport_queue management_request recovery durable_authority observed_wal_flush grant_to_slot_exit decision_to_first_receipt decision_to_second_receipt second_receipt_to_release local_request forwarded_request " + BackendStages), true},
 	Proposals:                 counter("raft_proposals_total", "Successfully submitted Raft service commands including forwarded commands and barriers.", "route", "local forwarded"),
 	ProposalFailures:          counter("raft_proposal_failures_total", "Errors returned by local command submission.", "", ""),
 	LeaderChanges:             counter("raft_leader_changes_total", "Locally observed changes to announced leader, including loss.", "", ""),
@@ -359,3 +365,5 @@ func (r *Recorder) render() []byte {
 	}
 	return out.Bytes()
 }
+
+const consensusKinds = "barrier retry_reserve retry_close domain_reserve domain_execute domain_close register-admit-v1 decision receipt release readiness other"

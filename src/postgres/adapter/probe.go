@@ -43,6 +43,7 @@ type Probe struct {
 	executionDrain          bool
 	executionSessions       map[uint64]*executionBackend
 	executionClosures       [2]gcs.ExecutionToken
+	closing                 [2]gcs.ExecutionToken
 	executionReserves       [2]executionReserve
 	executionReserveState   [2]atomic.Uint32
 	executionAdmissionWaits atomic.Int32

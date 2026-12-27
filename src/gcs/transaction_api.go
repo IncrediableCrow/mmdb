@@ -446,7 +446,7 @@ func (s *Service) readApplyDecision(ctx context.Context, cluster protocol.Cluste
 		return RecoveryDecision{}, foundation.Wrap(st.ErrorClass, "gcs.apply.halted", nil)
 	}
 	runtime := s.OperationalRuntime(target)
-	if err := s.transactionBarrier(ctx); err != nil {
+	if err := s.dataBarrier(ctx, "apply_authority"); err != nil {
 		return RecoveryDecision{}, err
 	}
 	read := func(l *loop) (RecoveryDecision, error) {

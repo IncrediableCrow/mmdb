@@ -249,14 +249,36 @@ func (p *Probe) RetryExecutionClosures(ctx context.Context, node *gcs.Service) {
 		if token.Allocation == 0 {
 			continue
 		}
-		if err := node.CloseExecution(ctx, token); err != nil {
-			continue
+		i := token.Domain - 1
+		single := node.CoalesceClosures()
+		if single {
+			p.mu.Lock()
+			skip := p.closing[i] == token || p.executionClosures[i] != token
+			if !skip {
+				p.closing[i] = token
+			}
+			p.mu.Unlock()
+			if skip {
+				p.Metrics.Add(observability.ConsensusEvents, "duplicate_close", 1)
+				continue
+			}
 		}
-		if p.dropClosureReply(token) {
+		failed := node.CloseExecution(ctx, token) != nil || p.dropClosureReply(token)
+		if failed {
+			if single {
+				p.mu.Lock()
+				if p.closing[i] == token {
+					p.closing[i] = gcs.ExecutionToken{}
+				}
+				p.mu.Unlock()
+			}
 			continue
 		}
 		p.observeP123Close(ctx, node, token)
 		p.mu.Lock()
+		if single && p.closing[i] == token {
+			p.closing[i] = gcs.ExecutionToken{}
+		}
 		if p.executionClosures[token.Domain-1] == token {
 			p.executionClosures[token.Domain-1] = gcs.ExecutionToken{}
 			if p.Logger != nil {

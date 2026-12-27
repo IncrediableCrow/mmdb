@@ -18,6 +18,7 @@ import (
 )
 
 type loop struct {
+	read                *safeRead
 	scheduler           finalSchedule
 	snapshotIndex       uint64
 	admissionChanged    chan struct{}
@@ -298,6 +299,7 @@ func (l *loop) fail(err error) {
 }
 
 func (l *loop) publish(state string) {
+	l.finishRead(state == "running")
 	s := l.service
 	raw := l.raw.BasicStatus()
 	old := s.status.Load()
@@ -332,6 +334,11 @@ func (l *loop) publish(state string) {
 func (l *loop) ready() {
 	for l.service.ctx.Err() == nil && l.inflight < appendLimit && !l.installing && l.raw.HasReady() {
 		rd := l.raw.Ready()
+		for _, rs := range rd.ReadStates {
+			if p := l.read; p != nil && string(rs.RequestCtx) == string(p.nonce[:]) {
+				p.index = rs.Index
+			}
+		}
 		l.installing = !raft.IsEmptySnap(rd.Snapshot)
 		job := appendJob{batch: Batch{
 			HardState: rd.HardState, Entries: rd.Entries, Snapshot: rd.Snapshot,
@@ -575,6 +582,9 @@ func applyWorker(ctx context.Context, m *machine, before func(context.Context), 
 				}
 				observeP123Applied(logger, m.transactions, entry.GetIndex(), r)
 				if r != nil {
+					if metrics != nil {
+						metrics.Add(observability.AppliedKinds, consensusKind(r.command), 1)
+					}
 					tracePerformanceCommand(logger, "applied", r.command, entry.GetIndex(), len(entry.GetData()), r.result.Rejection)
 					result.records = append(result.records, *r)
 				}
