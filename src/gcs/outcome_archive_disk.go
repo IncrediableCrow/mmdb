@@ -161,7 +161,30 @@ func buildOutcomeArchiveDisk(dir string, observe func(string) error, fill func(f
 	if err := directory.Sync(); err != nil {
 		return nil, err
 	}
-	return &OutcomeArchiveIndex{disk: &archiveDiskIndex{path: path, info: info, manifest: manifest, digest: digest}}, nil
+	return sealPublishedArchive(path, info, manifest, digest)
+}
+
+// До публикации связываем материал с проверенным исходным digest.
+// Идентичность для всех readers устанавливается один раз по конечному имени
+// после fsync каталога. Повторно привязывать уже установленный индекс нельзя.
+func sealPublishedArchive(path string, candidate os.FileInfo, manifest OutcomeArchiveManifest, digest [32]byte) (*OutcomeArchiveIndex, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Mode() != candidate.Mode() || info.Size() != candidate.Size() || !info.ModTime().Equal(candidate.ModTime()) {
+		return nil, &ArchiveValidationError{Reason: "publication_metadata_mismatch", Source: "publication", Path: path, Expected: manifest, ExpectedSize: candidate.Size(), ActualSize: info.Size(), ExpectedMtime: candidate.ModTime().UnixNano(), ActualMtime: info.ModTime().UnixNano()}
+	}
+	d := &archiveDiskIndex{path: path, info: info, manifest: manifest, digest: digest}
+	if err = d.verify(); err != nil {
+		var cause *archiveIndexError
+		reason := "seal_mismatch"
+		if errors.As(err, &cause) {
+			reason = cause.stage
+		}
+		return nil, errors.Join(&ArchiveValidationError{Reason: reason, Source: "publication", Path: path, Expected: manifest}, err)
+	}
+	return &OutcomeArchiveIndex{disk: d}, nil
 }
 
 // Индекс остаётся под временным именем до записи полного manifest.

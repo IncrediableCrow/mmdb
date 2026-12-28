@@ -69,3 +69,50 @@ func TestArchiveManifestFailureEvidence(t *testing.T) {
 	}
 	check(idx, "generation_identity_mismatch")
 }
+
+func TestArchivePublicationIdentity(t *testing.T) {
+	dir := t.TempDir()
+	stage, path := filepath.Join(dir, "stage"), filepath.Join(dir, "published")
+	at := time.Unix(1600000000, 0)
+	write := func(name, value string) {
+		t.Helper()
+		if err := os.WriteFile(name, []byte(value), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(name, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(stage, "verified")
+	original, err := os.Stat(stage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest, err := archiveIndexDigest(stage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := OutcomeArchiveManifest{Through: 9}
+	write(path, "tampered")
+	if _, err = sealPublishedArchive(path, original, m, digest); err == nil {
+		t.Fatal("не проверен digest после публикации")
+	}
+	write(path, "verified")
+	info, err := os.Stat(path)
+	if err != nil || os.SameFile(info, original) {
+		t.Fatal("нужны два разных inode", err)
+	}
+	index, err := sealPublishedArchive(path, original, m, digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = index.ValidateManifest(m); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Rename(stage, path); err != nil {
+		t.Fatal(err)
+	}
+	if index.MatchesManifest(m) {
+		t.Fatal("нельзя подменять даже идентичный файл после установки seal")
+	}
+}
