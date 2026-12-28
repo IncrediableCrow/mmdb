@@ -19,6 +19,13 @@ sys.path.insert(0,str(helper));import reconcile
 
 
 class NativeReconciliation(unittest.TestCase):
+    def test_ssh_optional(self):
+        from unittest.mock import patch
+        with patch.object(native.shutil, "which", return_value="/usr/bin/ssh"), patch.object(native, "run", return_value=SimpleNamespace(stdout="running", returncode=0)), patch.object(Path, "read_text", side_effect=lambda *a: next(lines)), patch.object(Path, "is_file", return_value=True), patch.object(Path, "exists", return_value=True), patch.object(native.platform,"machine",return_value="x86_64"):
+            lines = iter(['ID=ol\nVERSION_ID=10', 'systemd']*2)
+            self.assertTrue(native.preflight()["applicable"])
+            self.assertFalse(native.preflight(True)["applicable"])
+
     def test_exact_effect_and_reject_mismatch(self):
         token=str(uuid.uuid4()); owner=dict(Member=2,Epoch=1,Generation='pg-2'); tx='a'*64
         header=b'MWS\x01'+tx.encode()+struct.pack('>5Q',3,2,1,800,2)+bytes([4])+b'pg-2'+struct.pack('>H',1)

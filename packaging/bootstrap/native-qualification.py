@@ -27,7 +27,7 @@ def cli(*args, check=True):
     return dict(exit_code=p.returncode, result=json.loads(p.stdout))
 
 
-def preflight():
+def preflight(require_no_ssh=False):
     osrelease = {k:v.strip('\"') for k,v in (line.split('=',1) for line in Path('/etc/os-release').read_text().splitlines() if '=' in line)}
     pid1 = Path('/proc/1/comm').read_text().strip()
     manager = run(['systemctl','is-system-running'],check=False)
@@ -38,7 +38,8 @@ def preflight():
     data['pki_present'] = all((Path('/etc/mmdb/pki')/f).is_file() for f in ('ca.crt','node.crt','node.key'))
     data['storage_free_bytes'] = shutil.disk_usage('/var/lib' if Path('/var/lib').exists() else '/').free
     data['ssh_executables'] = [name for name in ('ssh','sshd','scp','sftp') if shutil.which(name)]
-    data['applicable'] = data['os']=='ol' and (data['version'] or '').startswith('10') and pid1=='systemd' and data['cgroup'] and manager.returncode==0 and not data['ssh_executables'] and data['pki_present'] and data['architecture'] in ('x86_64','aarch64')
+    data['applicable'] = data['os']=='ol' and (data['version'] or '').startswith('10') and pid1=='systemd' and data['cgroup'] and manager.returncode==0 and (not require_no_ssh or not data['ssh_executables']) and data['pki_present'] and data['architecture'] in ('x86_64','aarch64')
+    data['ssh_independence'] = ('BLOCKED' if data['ssh_executables'] else 'PASS') if require_no_ssh else 'NOT_APPLICABLE'
     return data
 
 
@@ -130,6 +131,7 @@ def compare(args):
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--require-no-ssh',action='store_true',help='отдельный контроль отсутствия SSH')
     parser.add_argument('action',choices=['preflight','collect','init','health','workload','planned-restart','recovery-check','rows','authority','compare'])
     parser.add_argument('--report',type=Path,required=True)
     parser.add_argument('--nodes',nargs=3)
@@ -148,7 +150,7 @@ def main():
     if args.report.exists():parser.error('отчёт уже существует; используйте новый путь')
     result=dict(action=args.action,time_utc=time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime()))
     try:
-        if args.action=='preflight':result.update(preflight())
+        if args.action=='preflight':result.update(preflight(args.require_no_ssh))
         elif args.action=='collect':result.update(collect())
         elif args.action=='init':
             if not args.nodes:parser.error('init требует --nodes')
