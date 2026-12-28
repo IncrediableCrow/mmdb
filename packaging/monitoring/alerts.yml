@@ -123,7 +123,7 @@ groups:
         expr: increase(mmdb_recovery_events_total{event="archive_validation_failed"}[10m]) > 0
         annotations:
           summary: Поколение индекса не прошло проверку
-      - alert: RecoveryStalled
+      - alert: RecoveryPositionStalled
         expr: mmdb_recovery_active == 1 and changes(mmdb_local_applied_position[10m]) == 0
         for: 10m
         annotations:
