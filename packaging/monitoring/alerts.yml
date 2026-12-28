@@ -114,3 +114,26 @@ groups:
         for: 5m
         annotations:
           summary: Проверьте доступность инициатора RELEASE, очередь Raft и задержки применения
+      - alert: ReplacementStalled
+        expr: mmdb_replacement_last_progress_age_seconds > 120
+        for: 1m
+        annotations:
+          summary: Лидер не наблюдает перехода замены к следующей фазе
+      - alert: ArchiveGenerationValidationFailed
+        expr: increase(mmdb_recovery_events_total{event="archive_validation_failed"}[10m]) > 0
+        annotations:
+          summary: Поколение индекса не прошло проверку
+      - alert: RecoveryStalled
+        expr: mmdb_recovery_active == 1 and changes(mmdb_local_applied_position[10m]) == 0
+        for: 10m
+        annotations:
+          summary: При восстановлении не наблюдается продвижения локальной позиции
+      - alert: RepeatedUnresolvedLookup
+        expr: increase(mmdb_recovery_events_total{event="outcome_unresolved"}[10m]) > 2
+        for: 2m
+        annotations:
+          summary: Несколько запросов исхода остались без точного ответа
+      - alert: ArchiveGenerationBuildFailed
+        expr: increase(mmdb_recovery_events_total{event="archive_build_failed"}[10m]) > 0
+        annotations:
+          summary: Ошибка построения производного индекса архива

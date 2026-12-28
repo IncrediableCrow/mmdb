@@ -7,12 +7,15 @@ import (
 	"slices"
 	"time"
 
+	"mmdb/src/foundation"
 	"mmdb/src/gcs"
+	"mmdb/src/observability"
 
 	"mmdb/protocol"
 )
 
 type replacementState struct {
+	Progress   *observability.ReplacementProgress `json:",omitempty"`
 	Membership gcs.Membership
 	Lease      *gcs.MaintenanceLease
 }
@@ -29,7 +32,11 @@ func (r *cluster) replacementStatus(ctx context.Context) (replacementState, erro
 		return replacementState{}, err
 	}
 	membership, err := n.CurrentMembership(ctx)
-	return replacementState{Membership: membership, Lease: admission.Lifecycle.Maintenance}, err
+	result := replacementState{Membership: membership, Lease: admission.Lifecycle.Maintenance}
+	if r.peer != nil {
+		result.Progress = r.peer.replacement.Load()
+	}
+	return result, err
 }
 
 func (r *cluster) authorizeReplacement(ctx context.Context, request Request) (replacementState, error) {
@@ -116,6 +123,7 @@ func (p *peerNetwork) continueReplacement() {
 			p.archiveLeaderFixture()
 			n := p.self.node.Load()
 			if n == nil || n.Status().Role != "StateLeader" {
+				p.replacement.Store(nil)
 				continue
 			}
 			ctx, cancel := context.WithTimeout(p.r.ctx, p.r.c.timeout())
@@ -125,67 +133,158 @@ func (p *peerNetwork) continueReplacement() {
 	}
 }
 
+// Единственный автор — цикл continueReplacement. Наблюдение не участвует в авторизации.
 func (p *peerNetwork) advanceReplacement(ctx context.Context, n *gcs.Service) {
-	admission, err := n.InspectAdmission(ctx)
-	if err != nil || admission.Active != "" || len(admission.Pending) != 0 {
-		return
+	var v observability.ReplacementProgress
+	prev := p.replacement.Load()
+	if prev != nil {
+		v = *prev
 	}
-	lease := admission.Lifecycle.Maintenance
-	if lease == nil || lease.Phase != "REPLACEMENT_AUTHORIZED" {
-		return
+	report := func(reason string, err error) {
+		now := time.Now().UTC()
+		v.Reason, v.Detail = reason, ""
+		p.r.metrics.Add(observability.ReplacementBlocked, reason, 1)
+		var e *foundation.Error
+		if errors.As(err, &e) {
+			v.Detail = e.Operation
+		}
+		if prev == nil || prev.Operation != v.Operation {
+			v.Started = now
+		}
+		changed := prev == nil || prev.Operation != v.Operation || prev.Phase != v.Phase || prev.Index != v.Index
+		if changed {
+			v.Progress = now
+			p.r.metrics.Add(observability.RecoveryEvents, "replacement_progress", 1)
+		} else {
+			p.r.metrics.Add(observability.RecoveryEvents, "replacement_retry", 1)
+		}
+		if changed || prev.Reason != reason || prev.Detail != v.Detail || now.Sub(v.Summary) >= 30*time.Second {
+			v.Summary = now
+			p.r.log.Info("replacement_progress", "operation", v.Operation, "phase", v.Phase, "index", v.Index, "epoch", v.Epoch, "next", v.Next, "reason", reason, "detail", v.Detail, "age_ms", now.Sub(v.Started).Milliseconds(), "blocked_ms", now.Sub(v.Progress).Milliseconds())
+		}
+		p.replacement.Store(&v)
 	}
-	membership, err := n.CurrentMembership(ctx)
+	a, err := n.InspectAdmission(ctx)
 	if err != nil {
+		if prev != nil {
+			report("inspect_admission_failed", err)
+		}
 		return
 	}
-	if lease.Target.Epoch == membership.Epoch {
-		health, err := p.survivorHealth(ctx, lease.Target.Member)
+	l := a.Lifecycle.Maintenance
+	if l == nil || l.Phase != "REPLACEMENT_AUTHORIZED" {
+		p.replacement.Store(nil)
+		return
+	}
+	v.Operation, v.Index = l.ID, l.Index
+	if prev == nil || prev.Operation != l.ID {
+		v.Phase = l.Phase
+		v.LastConfirmed = l.Phase
+	}
+	v.Next = "inspect_membership"
+	if a.Active != "" {
+		report("active_transaction", nil)
+		return
+	}
+	if len(a.Pending) > 0 {
+		report("pending_release", nil)
+		return
+	}
+	m, err := n.CurrentMembership(ctx)
+	if err != nil {
+		report("membership_read_failed", err)
+		return
+	}
+	v.Epoch = uint64(m.Epoch)
+	q := m.Operation
+	propose := func(health []gcs.Readiness) {
+		v.Next = string(q.Phase)
+		err := n.ProposeReplacement(ctx, q, health)
+		reason := "proposal_pending"
 		if err != nil {
+			reason = "proposal_rejected"
+			if foundation.Classify(err) == foundation.UnknownCommandOutcome {
+				reason = "proposal_unknown"
+			}
+			var e *foundation.Error
+			if errors.As(err, &e) {
+				switch e.Operation {
+				case "gcs.replacement.active":
+					reason = "pending_execution_closure"
+				case "gcs.replacement.recovery_dependency":
+					reason = "waiting_pin_release"
+				case "gcs.replacement.postgres_proof":
+					reason = "waiting_promotion"
+				}
+			}
+		}
+		report(reason, err)
+	}
+	if m.Epoch == l.Target.Epoch {
+		v.Next = string(gcs.RemoveVoter)
+		health, err := p.survivorHealth(ctx, l.Target.Member)
+		if err != nil {
+			report("survivor_health_failed", err)
 			return
 		}
-		q := gcs.ReplacementRequest{ID: lease.ID, Expected: lease.Target, NewMember: lease.NewMember,
-			Phase: gcs.RemoveVoter, Authorization: lease.Index, Binding: lease.Binding}
-		p.proposeMembership(ctx, n, q, health)
+		q = gcs.ReplacementRequest{ID: l.ID, Expected: l.Target, NewMember: l.NewMember, Phase: gcs.RemoveVoter, Authorization: l.Index, Binding: l.Binding}
+		if l.Target.Member == p.self.spec.ID {
+			v.Next = "transfer_leader"
+			err := n.TransferReplacement(ctx, q, health)
+			report("waiting_leader_transfer", err)
+			return
+		}
+		propose(health)
 		return
 	}
-	q := membership.Operation
-	if q.ID != lease.ID || q.Authorization != lease.Index {
+	if q.ID != l.ID || q.Authorization != l.Index {
+		report("membership_epoch_changed", nil)
 		return
 	}
+	v.Phase = string(q.Phase)
+	v.LastConfirmed = v.Phase
 	switch q.Phase {
 	case gcs.RemoveVoter:
+		v.Next = string(gcs.AddLearner)
 		if _, err := p.survivorHealth(ctx, 0); err != nil {
+			report("survivor_health_failed", err)
 			return
 		}
 		q.Phase = gcs.AddLearner
-		p.proposeMembership(ctx, n, q, nil)
+		propose(nil)
 	case gcs.AddLearner:
-		if err := n.EnsureLearnerSnapshot(ctx, membership.Epoch); err != nil {
+		v.Next = "snapshot"
+		if err := n.EnsureLearnerSnapshot(ctx, m.Epoch); err != nil {
+			report("waiting_snapshot", err)
 			return
 		}
-		if admission.LearnerRecovery.EvidenceVersion == 0 || len(admission.Lifecycle.Pins) != 0 {
+		v.Next = string(gcs.Promote)
+		if a.LearnerRecovery.EvidenceVersion == 0 {
+			report("waiting_recovery_evidence", nil)
+			return
+		}
+		if len(a.Lifecycle.Pins) != 0 {
+			report("waiting_pin_release", nil)
 			return
 		}
 		q.Phase = gcs.Promote
-		p.proposeMembership(ctx, n, q, nil)
+		propose(nil)
 	case gcs.Promote:
+		v.Next = "complete"
 		health, err := p.survivorHealth(ctx, 0)
 		if err != nil {
+			report("survivor_health_failed", err)
 			return
 		}
-		origin := readinessOf(admission, p.self.spec.ID).Origin
-		if _, err := n.Transact(ctx, gcs.CommandID("replacement-complete-"+q.ID), gcs.TransactionRequest{
-			Operation: gcs.CompleteReplacement, Origin: origin,
-			Lifecycle: &gcs.LifecycleRequest{ID: q.ID, NewMember: q.NewMember, ReplacementTarget: q.Expected, Health: health},
-		}); err == nil {
-			p.r.log.Info("replacement_completed", "operation", q.ID, "member", q.NewMember, "epoch", membership.Epoch)
+		origin := readinessOf(a, p.self.spec.ID).Origin
+		_, err = n.Transact(ctx, gcs.CommandID("replacement-complete-"+q.ID), gcs.TransactionRequest{Operation: gcs.CompleteReplacement, Origin: origin, Lifecycle: &gcs.LifecycleRequest{ID: q.ID, NewMember: q.NewMember, ReplacementTarget: q.Expected, Health: health}})
+		if err != nil {
+			report("waiting_completion", err)
+			return
 		}
-	}
-}
-
-func (p *peerNetwork) proposeMembership(ctx context.Context, n *gcs.Service, q gcs.ReplacementRequest, health []gcs.Readiness) {
-	if err := n.ProposeReplacement(ctx, q, health); err == nil {
-		p.r.log.Info("replacement_proposed", "operation", q.ID, "phase", q.Phase,
-			"old_member", q.Expected.Member, "new_member", q.NewMember, "authorization", q.Authorization)
+		p.replacement.Store(nil)
+		p.r.log.Info("replacement_completed", "operation", q.ID, "member", q.NewMember, "epoch", m.Epoch)
+	default:
+		report("lease_phase_changed", nil)
 	}
 }

@@ -194,7 +194,15 @@ func (r *cluster) startGCS(m *memberRuntime) error {
 		var installedManifest gcs.OutcomeArchiveManifest
 		logger, memberID := r.log, m.spec.ID
 		buildIndex := func(pub gcs.OutcomeArchivePublication, build func(string) (*gcs.OutcomeArchiveIndex, error)) (*gcs.OutcomeArchiveIndex, error) {
+			r.metrics.Add(observability.RecoveryEvents, "archive_build", 1)
 			index, err := buildArchiveGeneration(projectionDir, pub.Manifest, build)
+			if err != nil {
+				r.metrics.Add(observability.RecoveryEvents, "archive_build_failed", 1)
+				var e *gcs.ArchiveValidationError
+				if errors.As(err, &e) {
+					r.archiveMismatch(m, e)
+				}
+			}
 			if errors.Is(err, syscall.ENOSPC) {
 				logger.Error("archive_index_enospc", "member", memberID, "root", pub.Manifest.Digest, "error", err.Error())
 			}
@@ -202,12 +210,18 @@ func (r *cluster) startGCS(m *memberRuntime) error {
 		}
 		reclaimIndex := func(path string) {
 			if err := reclaimOwnedArchiveGeneration(projectionDir, path); err != nil {
+				r.metrics.Add(observability.RecoveryEvents, "archive_cleanup_failed", 1)
 				logger.Warn("archive_index_cleanup", "member", memberID, "error", err.Error())
+			} else {
+				r.metrics.Add(observability.RecoveryEvents, "archive_reclaimed", 1)
+				logger.Info("archive_generation_reclaimed", "member", memberID, "generation", path)
 			}
 		}
 		publishIndex := func(pub gcs.OutcomeArchivePublication, index *gcs.OutcomeArchiveIndex) {
 			installedManifest, installed = pub.Manifest, index
 			previous := m.archiveIndex.Swap(index)
+			r.metrics.Add(observability.RecoveryEvents, "archive_published", 1)
+			logger.Info("archive_generation_published", "member", memberID, "through", pub.Manifest.Through, "digest", pub.Manifest.Digest)
 			previous.RetireDerivedGeneration(index, reclaimIndex)
 		}
 		cfg.InstallActiveArchive = func(pub gcs.OutcomeArchivePublication, material []byte) (*gcs.OutcomeArchiveIndex, error) {
@@ -261,12 +275,16 @@ func (r *cluster) startGCS(m *memberRuntime) error {
 					})
 					r.archiveIndexMemory(m, "rebuild-after")
 					if err == nil {
+						r.metrics.Add(observability.RecoveryEvents, "archive_rebuild", 1)
 						r.log.Info("archive_index_rebuild", "member", m.spec.ID, "root", pub.Manifest.Digest,
 							"transactions", pub.Manifest.Transactions, "commands", pub.Manifest.Commands)
 					}
 				}
-				if err == nil && !index.MatchesManifest(pub.Manifest) {
-					return nil, errors.New("индекс не соответствует полному согласованному archive scope")
+				if err == nil {
+					if err = index.ValidateManifest(pub.Manifest); err != nil {
+						r.archiveMismatch(m, err)
+						return nil, err
+					}
 				}
 				if err == nil {
 					r.archiveProcessCut(m, "archive-delta.index-durable")
@@ -721,4 +739,12 @@ func Run(ctx context.Context, c Config) (result error) {
 		result = errors.Join(result, *failure)
 	}
 	return result
+}
+
+func (r *cluster) archiveMismatch(m *memberRuntime, err error) {
+	r.metrics.Add(observability.RecoveryEvents, "archive_validation_failed", 1)
+	var e *gcs.ArchiveValidationError
+	if errors.As(err, &e) {
+		r.log.Error("archive_generation_validation_failed", "member", m.spec.ID, "incarnation", r.runtimeIncarnation, "reason", e.Reason, "source", e.Source, "evidence", e)
+	}
 }

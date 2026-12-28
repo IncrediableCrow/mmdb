@@ -282,9 +282,7 @@ func (i *OutcomeArchiveIndex) RetireDerivedGeneration(successor *OutcomeArchiveI
 }
 
 func (d *archiveDiskIndex) current() bool {
-	info, err := os.Stat(d.path)
-	return err == nil && os.SameFile(info, d.info) && info.Size() == d.info.Size() &&
-		info.ModTime().Equal(d.info.ModTime())
+	return d.validateStat("base") == nil
 }
 
 func archiveIndexDigest(path string) (sum [32]byte, err error) {
@@ -372,13 +370,7 @@ func (i *OutcomeArchiveIndex) Usable() bool { return i.usable() }
 
 // MatchesManifest используется до установки производной projection.
 func (i *OutcomeArchiveIndex) MatchesManifest(expected OutcomeArchiveManifest) bool {
-	if !i.usable() || i.disk == nil {
-		return false
-	}
-	if i.scope != nil {
-		return i.scope.manifest == expected
-	}
-	return i.disk.manifest == expected
+	return i.ValidateManifest(expected) == nil
 }
 
 func readArchiveIndexTransaction(b archiveIndexView, id protocol.TransactionID) (transactionRecord, bool, error) {

@@ -528,3 +528,54 @@ func TestReplacementRestartBeforeRemove(t *testing.T) {
 	}
 	t.Logf("leader=%d; exact pre-remove lease restored", leader)
 }
+
+func TestAuthorizedReplacementOfCurrentLeader(t *testing.T) {
+	c, _ := startDynamicClusterWithForwarding(t, true)
+	txBootstrap(c, 1)
+	all := []uint64{1, 2, 3}
+	a, err := c.nodes[1].InspectAdmission(c.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	health := []gcs.Readiness{a.CurrentReadiness[1], a.CurrentReadiness[2]}
+	r := gcs.TransactionRequest{Operation: gcs.AuthorizeReplacement, Origin: txOrigin(2), Lifecycle: &gcs.LifecycleRequest{ID: "replace-leader", ReplacementTarget: txOrigin(1), NewMember: 4, Health: health}}
+	transact(c, 2, "authorize-current-leader", r, "")
+	a, err = c.nodes[1].InspectAdmission(c.ctx)
+	if err != nil || a.Lifecycle.Maintenance == nil {
+		t.Fatal(err)
+	}
+	lease := a.Lifecycle.Maintenance
+	q := gcs.ReplacementRequest{ID: lease.ID, NewMember: 4, Expected: lease.Target, Authorization: lease.Index, Phase: gcs.RemoveVoter}
+	c.until(all, func() bool {
+		return c.nodes[2].Status().Applied >= lease.Index && c.nodes[3].Status().Applied >= lease.Index
+	})
+	if err := c.nodes[1].ProposeReplacement(c.ctx, q, health); err == nil {
+		t.Fatal("допущено удаление себя")
+	}
+	bad := q
+	bad.Authorization++
+	if err := c.nodes[1].TransferReplacement(c.ctx, bad, health); err == nil {
+		t.Fatal("неверная авторизация")
+	}
+	if err := c.nodes[1].TransferReplacement(c.ctx, q, health); err != nil {
+		t.Fatal(err)
+	}
+	c.until(all, func() bool {
+		return c.nodes[2].Status().Role == "StateLeader" || c.nodes[3].Status().Role == "StateLeader"
+	})
+	leader := c.nodes[2]
+	if leader.Status().Role != "StateLeader" {
+		leader = c.nodes[3]
+	}
+	c.until(all, func() bool {
+		err := leader.ProposeReplacement(c.ctx, q, health)
+		if err != nil && foundation.Classify(err) != foundation.TemporaryUnavailable {
+			t.Fatal(err)
+		}
+		return err == nil
+	})
+	c.until([]uint64{2, 3}, func() bool {
+		m, err := leader.CurrentMembership(c.ctx)
+		return err == nil && m.Operation.ID == lease.ID && m.Operation.Phase == gcs.RemoveVoter && m.Voters[0] == 0
+	})
+}

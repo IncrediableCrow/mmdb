@@ -123,6 +123,8 @@ func clusterCommand(args []string) error {
 			return errors.New("ожидается checkpoint ID")
 		}
 		return integration.Admin(ctx, c, integration.Request{Action: action, Checkpoint: args[2]}, os.Stdout)
+	case "outcome":
+		return lookupOutcome(ctx, c, args[2:], os.Stdout)
 	case "transaction":
 		if len(args) != 3 {
 			return errors.New("ожидается global transaction ID")

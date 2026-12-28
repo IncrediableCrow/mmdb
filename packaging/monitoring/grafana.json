@@ -1009,6 +1009,94 @@
           "expr": "histogram_quantile(0.95, sum by (instance, stage, le) (rate(mmdb_transaction_stage_duration_seconds_bucket{stage=~\"decision_to_first_receipt|decision_to_second_receipt|second_receipt_to_release|release_to_ack_ipc|ack_ipc_to_close|completion_pass\"}[5m])))"
         }
       ]
+    },
+    {
+      "id": 35,
+      "type": "timeseries",
+      "title": "Замена узла, секунд с последней смены фазы",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 167,
+        "w": 24,
+        "h": 7
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "mmdb_replacement_last_progress_age_seconds",
+          "legendFormat": "{{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 36,
+      "type": "timeseries",
+      "title": "Причины ожидания замены",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 174,
+        "w": 24,
+        "h": 7
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by(instance,reason) (rate(mmdb_replacement_checks_total[5m]))",
+          "legendFormat": "{{instance}} {{reason}}"
+        }
+      ]
+    },
+    {
+      "id": 37,
+      "type": "timeseries",
+      "title": "Поколения архива и поиск решений",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 181,
+        "w": 24,
+        "h": 7
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by(instance,event) (increase(mmdb_recovery_events_total[5m]))",
+          "legendFormat": "{{instance}} {{event}}"
+        }
+      ]
+    },
+    {
+      "id": 38,
+      "type": "timeseries",
+      "title": "Согласованные COMMIT до RELEASE",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 188,
+        "w": 24,
+        "h": 7
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "mmdb_immutable_pending",
+          "legendFormat": "{{instance}}"
+        }
+      ]
     }
   ]
 }

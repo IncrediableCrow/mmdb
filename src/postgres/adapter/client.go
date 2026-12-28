@@ -419,7 +419,7 @@ func (p *Probe) traceClientReply(conn *net.UnixConn, phase, correlation string, 
 	}
 	p.Logger.Info("adapter_outcome_uncertain", "phase", phase, "correlation", correlation, "backend_pid", adapterBackendPID(conn),
 		"member", p.Origin.Member, "epoch", p.Origin.Epoch, "generation", p.Origin.Generation,
-		"transaction", live.ID, "grant_index", live.Grant.Index, "failure", foundation.Classify(err))
+		"transaction", live.ID, "grant_index", live.Grant.Index, "allocation", live.SplitFloor.Execution.Allocation, "runtime", live.SplitFloor.Execution.Runtime, "original_xid", live.SplitFloor.FullTransactionID, "failure", foundation.Classify(err))
 }
 
 func (p *Probe) clientClaim(ctx, request context.Context, node *gcs.Service, conn *net.UnixConn, reader *bufio.Reader, key gcs.TransactionKey, nonce string, automatic bool) {

@@ -17,6 +17,7 @@ import (
 
 	"mmdb/protocol"
 	"mmdb/src/gcs"
+	"mmdb/src/observability"
 	"mmdb/src/postgres/adapter"
 	"mmdb/src/postgres/recovery"
 )
@@ -44,16 +45,20 @@ type MemberStatus struct {
 }
 
 type Status struct {
-	Profile string
-	Cluster string
-	Leader  protocol.MemberID
-	Quorum  bool
-	Global  gcs.AdmissionStatus
-	Members []MemberStatus
+	Replacement *observability.ReplacementProgress `json:",omitempty"`
+	Profile     string
+	Cluster     string
+	Leader      protocol.MemberID
+	Quorum      bool
+	Global      gcs.AdmissionStatus
+	Members     []MemberStatus
 }
 
 func (r *cluster) status(ctx context.Context) Status {
 	s := Status{Profile: Profile, Cluster: r.c.Cluster}
+	if r.peer != nil {
+		s.Replacement = r.peer.replacement.Load()
+	}
 	if n := r.leader(); n != nil {
 		s.Leader = n.Status().Leader
 		// Свежая согласованная позиция, отдельно от локального наблюдения.
@@ -401,6 +406,16 @@ func (r *cluster) serve() error {
 			var d gcs.TransactionOutcome
 			lookup, finish := context.WithTimeout(ctx, r.c.timeout())
 			d, err = r.decided(lookup, op.Transaction)
+			event := "outcome_unresolved"
+			if err == nil && d.ID == op.Transaction {
+				switch d.Decision {
+				case gcs.Commit:
+					event = "outcome_commit"
+				case gcs.Abort:
+					event = "outcome_abort"
+				}
+			}
+			r.metrics.Add(observability.RecoveryEvents, event, 1)
 			finish()
 			result = d
 		case "stop":

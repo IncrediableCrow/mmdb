@@ -98,6 +98,7 @@ func (r *cluster) sampleLocal(m *memberRuntime) {
 		sample.Set("release_position", "Locally applied strict RELEASE floor.", float64(o.Release))
 		sample.Set("agreed_frontier", "Locally applied decision sequence.", float64(o.Frontier))
 		sample.Set("release_lag_positions", "Locally applied decision frontier minus RELEASE.", distance(o.Frontier, o.Release))
+		sample.Set("immutable_pending", "Local immutable commits awaiting RELEASE.", float64(o.ImmutablePending))
 		sample.Set("pending_decisions", "Locally applied pending decision depth.", float64(o.PendingDecisions))
 		sample.Set("archive_through", "Locally applied authoritative archive coverage.", float64(o.ArchiveThrough))
 		sample.Set("retention_material_floor", "Locally agreed retired material floor.", float64(o.MaterialFloor))
@@ -141,6 +142,14 @@ func (r *cluster) sampleLocal(m *memberRuntime) {
 			sample.Set("recovery_active", "Local recovery phase requires or performs work.", 0)
 		}
 		m.mu.Unlock()
+	}
+	if r.peer != nil {
+		v := r.peer.replacement.Load()
+		r.metrics.Replacement(v)
+		sample.Bool("replacement_observed", "Leader has observed an outstanding replacement.", v != nil)
+		if v != nil {
+			sample.Set("replacement_last_progress_age_seconds", "Age of last locally observed replacement phase transition.", max(0, time.Since(v.Progress).Seconds()))
+		}
 	}
 	r.metrics.Publish(sample, false)
 }

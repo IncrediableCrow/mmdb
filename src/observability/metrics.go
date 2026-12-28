@@ -72,6 +72,8 @@ const (
 	InsertEvents
 	CertificationSuffix
 	AppliedGrants
+	ReplacementBlocked
+	RecoveryEvents
 	CompletionEvents
 	ConsensusEvents
 	ProposalKinds
@@ -102,6 +104,8 @@ var families = [...]family{
 	BackendRefusals:      counter("backend_refusals_total", "Observed 57P03 by backend check.", "stage", BackendStages),
 	BackendLoss:          counter("backend_event_losses_total", "Reported earlier send failures or invalid local events. Lower bound.", "cause", "send invalid consumer"),
 	ReadinessTransitions: counter("applied_readiness_transitions_total", "Local member readiness at the applied RELEASE floor, including replay.", "to", "ready behind"),
+	ReplacementBlocked:   counter("replacement_checks_total", "Leader coordination checks by bounded reason.", "reason", "active_transaction pending_release pending_execution_closure waiting_pin_release waiting_promotion waiting_snapshot waiting_recovery_evidence waiting_completion waiting_leader_transfer membership_epoch_changed lease_phase_changed membership_read_failed inspect_admission_failed survivor_health_failed proposal_pending proposal_rejected proposal_unknown"),
+	RecoveryEvents:       counter("recovery_events_total", "Local recovery and lookup observations.", "event", "archive_rebuild archive_build archive_published archive_reclaimed archive_cleanup_failed archive_validation_failed archive_build_failed replacement_retry replacement_progress outcome_commit outcome_abort outcome_unresolved"),
 	CompletionEvents:     counter("completion_events_total", "Local worker calls, exact receipt observations and advisory scheduling events.", "event", "reuse reuse_rejected memo_invalid publish repeat_receipt release_call repeat_release skip publisher deferred fallback ack_wait ack_fallback"),
 	ConsensusEvents:      counter("consensus_events_total", "Local authority calls, ReadIndex outcomes and suppressed concurrent close attempts.", "event", "read_authority apply_authority index_success index_unknown duplicate_close"),
 	ProposalKinds:        counter("consensus_proposals_total", "Local Raft proposal submissions by operation.", "kind", consensusKinds),
@@ -164,7 +168,15 @@ type completionClock struct {
 	number       uint64
 	release, ack time.Time
 }
+
+func (r *Recorder) Replacement(p *ReplacementProgress) {
+	if r != nil {
+		r.replacement.Store(p)
+	}
+}
+
 type Recorder struct {
+	replacement                atomic.Pointer[ReplacementProgress]
 	workers                    atomic.Int64
 	clocks                     [2]atomic.Pointer[completionClock]
 	queueDepth, queueCapacity  atomic.Int64
@@ -269,11 +281,17 @@ type Observation struct {
 	Available  bool     `json:"available"`
 }
 
+type ReplacementProgress struct {
+	Operation, Phase, LastConfirmed, Next, Reason, Detail string
+	Index, Epoch                                          uint64
+	Started, Progress, Summary                            time.Time
+}
 type Diagnostic struct {
-	Version       int                `json:"version"`
-	Authoritative bool               `json:"authoritative"`
-	Sources       []Observation      `json:"sources"`
-	Values        map[string]float64 `json:"values"`
+	Replacement   *ReplacementProgress `json:"replacement,omitempty"`
+	Version       int                  `json:"version"`
+	Authoritative bool                 `json:"authoritative"`
+	Sources       []Observation        `json:"sources"`
+	Values        map[string]float64   `json:"values"`
 }
 
 func (r *Recorder) Queue(depth, capacity int) {
@@ -323,11 +341,11 @@ func (r *Recorder) gauges(now time.Time) (Sample, []Observation) {
 
 func (r *Recorder) Diagnostic() Diagnostic {
 	values, sources := r.gauges(time.Now())
-	result := Diagnostic{Version: 1, Sources: sources, Values: make(map[string]float64, len(values))}
+	result := Diagnostic{Replacement: r.replacement.Load(), Version: 1, Sources: sources, Values: make(map[string]float64, len(values))}
 	for key, value := range values {
 		result.Values[key] = value.value
 	}
-	for _, metric := range []Metric{CompletionEvents, ConsensusEvents, BackendEvents, BackendErrors, BackendRefusals, BackendLoss, FinalizationFailures, QueueEvents, ReserveOne, ReserveTwo, DomainTransitions, AdmissionRefusals, CompactionReasons, CompactionDeferred, FinalizeEvents, FinalizeGates, InsertEvents, Certification, CertificationDependencies, CertificationConflicts, AppliedDecisions} {
+	for _, metric := range []Metric{ReplacementBlocked, RecoveryEvents, CompletionEvents, ConsensusEvents, BackendEvents, BackendErrors, BackendRefusals, BackendLoss, FinalizationFailures, QueueEvents, ReserveOne, ReserveTwo, DomainTransitions, AdmissionRefusals, CompactionReasons, CompactionDeferred, FinalizeEvents, FinalizeGates, InsertEvents, Certification, CertificationDependencies, CertificationConflicts, AppliedDecisions} {
 		for i, label := range families[metric].values {
 			result.Values["mmdb_"+families[metric].name+"."+label] = float64(r.data[metric][i].count.Load())
 		}

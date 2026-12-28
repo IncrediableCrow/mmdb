@@ -7,6 +7,7 @@ import (
 
 // Observation содержит только локально применённое состояние.
 type Observation struct {
+	ImmutablePending                                                  int
 	At                                                                time.Time
 	Raft                                                              Status
 	Snapshot, Frontier, Release, ArchiveThrough, MaterialFloor        uint64
@@ -57,6 +58,13 @@ func (l *loop) observe(status *Status) {
 	}
 	if !t.variantB && t.active != "" && t.sequence > t.floor {
 		value.PendingDecisions = 1
+	}
+	for _, id := range append(t.pending[:len(t.pending):len(t.pending)], t.active) {
+		if id != "" {
+			if r, ok := t.records[id]; ok && r.Decision == Commit && !r.Released {
+				value.ImmutablePending++
+			}
+		}
 	}
 	for _, slot := range t.executionPermissions[s.config.Member] {
 		if slot.Number != 0 && slot.Closed == 0 {

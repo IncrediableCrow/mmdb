@@ -255,9 +255,25 @@ func (s *Service) ProposeReplacement(ctx context.Context, q ReplacementRequest, 
 		if err != nil {
 			return struct{}{}, err
 		}
-		if l.raw.BasicStatus().RaftState != raft.StateLeader || l.configPending || l.inflight != 0 ||
-			l.applied < l.initialCommit || last != l.applied || len(l.pending) != 0 || l.raw.HasReady() {
-			return struct{}{}, unavailable()
+		var gate string
+		switch {
+		case l.raw.BasicStatus().RaftState != raft.StateLeader:
+			gate = "leader_changed"
+		case l.configPending:
+			gate = "proposal_pending"
+		case l.inflight != 0:
+			gate = "inflight"
+		case l.applied < l.initialCommit:
+			gate = "initial_commit"
+		case last != l.applied:
+			gate = "unapplied_tail"
+		case len(l.pending) != 0:
+			gate = "pending_commands"
+		case l.raw.HasReady():
+			gate = "raft_ready"
+		}
+		if gate != "" {
+			return struct{}{}, foundation.Wrap(foundation.TemporaryUnavailable, "gcs.replacement."+gate, nil)
 		}
 		if l.membership.Operation == q {
 			return struct{}{}, nil
@@ -314,4 +330,43 @@ func (s *Service) ProposeReplacement(ctx context.Context, q ReplacementRequest, 
 		return struct{}{}, nil
 	})
 	return err
+}
+
+// TransferReplacement передаёт только лидерство. Состав меняет новый
+// лидер после повторной проверки обоих выживших на актуальной позиции.
+func (s *Service) TransferReplacement(ctx context.Context, q ReplacementRequest, health []Readiness) error {
+	if !s.config.DynamicMembership || q.Expected.Member != s.config.Member || q.Phase != RemoveVoter || q.Authorization == 0 || len(health) != 2 {
+		return foundation.Wrap(foundation.InvalidConfiguration, "gcs.replacement.transfer", nil)
+	}
+	copy(q.Health[:], health)
+	_, err := call(s, ctx, false, func(l *loop) (struct{}, error) {
+		raw := l.raw.BasicStatus()
+		if raw.RaftState != raft.StateLeader || l.configPending || l.applied < l.initialCommit || l.applied < q.Authorization || q.Expected.Epoch != l.membership.Epoch ||
+			!removalPrerequisites(l.membership.identity(s.config.Identity), l.transactions, q) {
+			return struct{}{}, foundation.Wrap(foundation.StaleState, "gcs.replacement.transfer_guard", nil)
+		}
+		var target uint64
+		l.raw.WithProgress(func(id uint64, typ raft.ProgressType, pr tracker.Progress) {
+			if typ != raft.ProgressTypeLearner && pr.RecentActive && pr.Match >= l.applied &&
+				(id == uint64(q.Health[0].Origin.Member) || id == uint64(q.Health[1].Origin.Member)) && (target == 0 || id < target) {
+				target = id
+			}
+		})
+		if target == 0 {
+			return struct{}{}, unavailable()
+		}
+		l.raw.TransferLeader(target)
+		return struct{}{}, nil
+	})
+	return err
+}
+
+func (l *loop) replacementTransferAllowed(sender protocol.MemberID, term uint64) bool {
+	cfg := l.service.config
+	raw := l.raw.BasicStatus()
+	lease := l.transactions.maintenance
+	return cfg.DynamicMembership && raw.RaftState == raft.StateFollower && raw.GetTerm() == term && raw.Lead == uint64(sender) &&
+		lease != nil && lease.Phase == "REPLACEMENT_AUTHORIZED" && lease.Target.Member == sender && lease.Target.Epoch == l.membership.Epoch &&
+		lease.Target == l.transactions.readiness[sender].Origin && l.applied >= lease.Index && lease.Index != 0 &&
+		l.membership.voter(sender) && l.membership.voter(cfg.Member) && l.transactions.quiescent() && len(l.transactions.pins) == 0
 }

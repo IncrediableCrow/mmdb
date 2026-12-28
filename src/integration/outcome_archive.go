@@ -862,8 +862,8 @@ func buildArchiveGeneration(parent string, manifest gcs.OutcomeArchiveManifest, 
 		return nil, err
 	}
 	index, err := build(dir)
-	if err == nil && !index.MatchesManifest(manifest) {
-		err = errors.New("поколение индекса не соответствует archive scope")
+	if err == nil {
+		err = index.ValidateManifest(manifest)
 	}
 	if err == nil {
 		active := filepath.Dir(parent)

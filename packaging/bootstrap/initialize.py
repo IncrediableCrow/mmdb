@@ -990,6 +990,7 @@ def local_status(args, action):
                 authoritative=quorum, profile=launch["phase"] if launch else None,
                 released=released, admission=admission, admission_reason=admission_reason,
                 readiness_authoritative=readiness_authoritative, recovery_phase=recovery.get("Phase"), members=members,
+                replacement_progress=value.get("Replacement"),
                 membership_authoritative=member_state is not None,
                 membership_epoch=member_state["Membership"]["Epoch"] if member_state else None,
                 membership_operation=member_state["Membership"]["Operation"] if member_state else None,

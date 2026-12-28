@@ -74,6 +74,7 @@ func (l *peerLink) queue(kind pb.MessageType) chan peerFrame {
 }
 
 type peerNetwork struct {
+	replacement        atomic.Pointer[observability.ReplacementProgress]
 	r                  *cluster
 	self               *memberRuntime
 	tls                *tls.Config

@@ -383,7 +383,7 @@ func (s *Service) Receive(ctx context.Context, peer Peer, message *pb.Message) e
 			}
 		}
 	case pb.MsgTimeoutNow:
-		if !allowArchiveFixtureTimeoutNow() {
+		if !cfg.DynamicMembership && !allowArchiveFixtureTimeoutNow() {
 			return foundation.Wrap(foundation.UnsupportedCapability, "gcs.peer.message", nil)
 		}
 	case pb.MsgAppResp, pb.MsgHeartbeat, pb.MsgHeartbeatResp,
@@ -495,6 +495,9 @@ func (s *Service) Receive(ctx context.Context, peer Peer, message *pb.Message) e
 					return struct{}{}, foundation.Wrap(foundation.InvalidIdentity, "gcs.peer.voter", nil)
 				}
 			}
+		}
+		if message.GetType() == pb.MsgTimeoutNow && !l.replacementTransferAllowed(peer.Member, message.GetTerm()) && !allowArchiveFixtureTimeoutNow() {
+			return struct{}{}, foundation.Wrap(foundation.UnsupportedCapability, "gcs.peer.message", nil)
 		}
 		if message.GetType() == pb.MsgProp {
 			if cfg.DynamicMembership {
