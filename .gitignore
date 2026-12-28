@@ -48,3 +48,6 @@ core.*
 /archive/
 # Атомарная доставка квалифицированных RPM
 /.rpm-delivery-*
+/mmdb-bench*.pyz
+/bench-results/
+mmdb-benchmark-*.tar.zst

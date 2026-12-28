@@ -1,0 +1,278 @@
+MMDB • испытания на трёх независимых Oracle Linux 10 x86_64
+============================================================
+
+Только выделенный тестовый кластер. Выполняйте от root на каждом voter
+в закрытом рабочем каталоге вне /var/lib/mmdb. Нужны три разных адреса
+IPv4, systemd, cgroup v2 и синхронизированные часы. Контейнер допустим.
+Между тремя адресами разрешите TCP 57432 (управление mTLS 1.3) и 57431
+(Raft и recovery). SQL остаётся на loopback. Нагрузку запускает владелец.
+Нет удалённой установки, отправки результатов, автоматической смены настроек
+или повторного выполнения SQL после ошибки.
+
+1. Установка на каждом чистом сервере
+-------------------------------------
+
+Сверьте обе суммы с поставкой. Запускайте команды по блокам, при ошибке
+остановитесь. Рабочий каталог и исполняемые файлы должны быть доверенными.
+
+    umask 077
+    rpmfile=mmdb-runtime-p13-0.1.0-0.20.p13.el10.x86_64.rpm
+    sha256sum "$rpmfile" mmdb-bench.pyz
+    dnf install "./$rpmfile" python3 openssl systemd util-linux iproute coreutils rpm glibc-common zstd iputils
+    test "$(readlink -f /etc/mmdb/active)" = /opt/mmdb-p13/0.1.0-0.20.p13.el10
+    install -m 0755 mmdb-bench.pyz /usr/local/bin/mmdb-bench
+    mmdb-bench --help
+
+На чистой установке RPM выбирает единственный prefix. При несовпадении
+остановитесь и используйте регламент offline upgrade. Не подменяйте active.
+DNF разрешает зависимости библиотек. libpq, psql и pg_test_fsync входят в
+runtime. iputils нужен для ICMP. Для отдельного генератора без RPM нужны
+python3, libpq и zstd. Docker, pip, SSH и серверный агент не требуются.
+
+2. Существующая PKI и конфигурация
+-----------------------------------
+
+Администратор заранее размещает в /etc/mmdb/pki (root:mmdb-preview 0750)
+ca.crt с доверенными корневыми CA и node.crt с leaf, затем intermediate CA
+по цепочке (оба root:mmdb-preview 0640). node.key — соответствующий PEM без
+пароля, mmdb-preview:mmdb-preview 0600. Не устанавливайте CA private key.
+Обе EKU clientAuth и serverAuth, точный уникальный DNS SAN участника.
+Дополнительные SAN допустимы, если они не удостоверяют другой узел из
+политики. Для этого варианта не добавляйте URI SAN. CN и wildcard недостаточны.
+
+На каждом замените имя своим FQDN. Обе последние суммы должны совпасть.
+
+    host=db1.example.net
+    (cd /etc/mmdb/pki && stat -c '%U:%G %a %n' . ca.crt node.crt node.key)
+    (
+      set -e -o pipefail
+      cd /etc/mmdb/pki
+      openssl x509 -in node.crt -noout -dates -ext subjectAltName,extendedKeyUsage
+      for purpose in sslserver sslclient; do
+        openssl verify -CAfile ca.crt -untrusted node.crt -purpose "$purpose" -verify_hostname "$host" node.crt
+      done
+      openssl x509 -in node.crt -noout -pubkey | sha256sum
+      openssl pkey -in node.key -pubout | sha256sum
+    )
+
+В /etc/mmdb/mmdb.conf сохраните существующие поля и добавьте или уточните
+следующие значения JSON. На всех трёх одна карта bootstrap_peers. Замените
+примеры реальными адресами и именами. advertised_address на каждом свой,
+при нескольких адресах укажите его явно. Для полной диагностики включите
+локальный exporter до первого запуска. По умолчанию он выключен.
+
+    "advertised_address": "192.0.2.11",
+    "bootstrap_peers": {
+      "192.0.2.11": "db1.example.net",
+      "192.0.2.12": "db2.example.net",
+      "192.0.2.13": "db3.example.net"
+    },
+    "metrics": {"enabled": true, "listen_address": "127.0.0.1", "port": 57433}
+
+3. Первый запуск
+-----------------
+
+Порядок member ID соответствует сортировке числовых IPv4 по возрастанию.
+До init задайте n=1, 2 или 3 соответственно. Исправьте BLOCKED. До init
+предупреждения об отсутствии действующего процесса и каталогов ожидаемы.
+
+    n=1
+    mmdb-bench preflight --node "$n" --rpm "$rpmfile" --run-id setup01
+    systemctl enable --now mmdb
+    mmdbctl status --json
+
+Только один раз на одном из трёх новых участников, ожидающих инициализацию,
+после запуска всех сервисов. Замените имена. Не выполняйте при существующем
+кластере, не удаляйте его state. При прерывании сохраните исходный plan и
+разберите статус операции перед её штатным продолжением.
+
+    mmdbctl init db1.example.net db2.example.net db3.example.net --profile multimaster
+
+Далее на всех трёх дождитесь READY и quorum.
+
+    mmdbctl status --json
+    mmdbctl diagnostics --json
+    mmdb-bench preflight --run-id infra01 --rpm "$rpmfile"
+    mmdb-bench inspect --run-id infra01
+    mmdb-bench network --samples 20 --run-id infra01
+    install -d -m 0700 /var/lib/mmdb-bench
+    mmdb-bench storage --samples 100 --run-id infra01
+    mmdb-bench collect --run-id infra01
+
+Не совмещайте storage с SQL нагрузкой, сборками или архивацией на любом
+участнике. Используйте пустой --scratch на том же устройстве вне дерева
+state, PGDATA, WAL и архивов. Проверьте covers, при разных устройствах
+повторите на каждом с отдельным scratch и отдельным run-id. Если отдельный
+том полностью занят каталогом БД, нужен безопасный соседний каталог на том
+же томе. Инструмент не изменяет монтирование. Запись ограничена 1000 блоков
+по 64 КиБ на файл. pg_test_fsync — дополнительная отдельная проверка.
+--no-ssh у preflight нужен только для контроля отсутствия исполняемых SSH.
+RTT — ping, jitter — стандартное отклонение. TCP, TLS и ответ observe после
+handshake указаны отдельно. Management закрывает соединение после ответа.
+Постоянные SQL-соединения проверяются рабочей нагрузкой. Недоступные данные
+помечены NOT_OBSERVED. Проверка не меняет firewall или clock.
+
+4. Испытания и сверка
+----------------------
+
+--isolated подтверждает, что accounts в probe — выделенная тестовая таблица
+без пользовательских данных и посторонних писателей. Запрещено на production.
+Каждой серии задавайте новый простой run-id без секретов, общий для трёх
+узлов. От него вычисляются диапазон bigint и тестовый token. Инструмент
+проверяет занятость, вставляет собственные строки для UPDATE и DELETE.
+Не запускайте другие процессы в том же диапазоне. Для проверки клиент
+читает id, amount, token из всей accounts с сортировкой, сохраняет только
+относительные номера и счётчики своих эффектов. База растёт, планируйте
+объём. Автоматического удаления данных нет.
+
+Сначала smoke на одном voter, затем по очереди на остальных с новыми ID.
+Выполните verify и collect на всех трёх после каждого запуска, в том числе
+там, где генератор не работал. Перед следующей серией дождитесь drain.
+Пример одного клиента на выбранном voter (роль см. mmdb_raft_is_leader).
+
+    mmdb-bench smoke --isolated --run-id smoke01
+    mmdb-bench verify --run-id smoke01
+    mmdb-bench collect --run-id smoke01
+    mmdb-bench run --isolated --suite baseline --workload insert --attempts 30 --run-id solo01
+    mmdb-bench verify --run-id solo01
+    mmdb-bench collect --run-id solo01
+
+Для одновременного запуска выберите Unix-время через 2–3 минуты на одном
+узле командой date -d '+3 minutes' +%s. Введите одно и то же число на всех
+трёх. Работайте из одного и того же локального каталога на каждом сервере.
+
+    read -r -p 'Общая секунда старта UTC: ' T
+    mmdb-bench run --isolated --suite concurrency --clients 4 --attempts 400 --start-at "$T" --run-id c04
+
+После завершения всех трёх команд и выхода из активных операций, до новой
+нагрузки, на каждом voter выполните обе команды. При несовпадении результатов
+сохраните исходные файлы и прекратите нагрузку.
+
+    mmdb-bench verify --run-id c04
+    mmdb-bench collect --run-id c04
+
+Это 12 постоянных соединений и 1200 попыток суммарно. --clients задаётся на
+voter, --attempts, --rate и --commits на процесс генератора. Без --rate
+применяется замкнутая модель, с ним каждый клиент выполняет свою полосу
+плановых поступлений, отставание измеряется lag_ms. Число одновременных
+запросов ограничено числом клиентов. При неготовности к T серия прерывается.
+Не возобновляйте SQL с прежним ID. Для interrupted series сохраните архивы.
+
+Для sustained выберите новую секунду и ID. Два альтернативных примера.
+
+    mmdb-bench run --isolated --suite sustained --clients 4 --duration 600 --start-at "$T" --run-id s10
+    mmdb-bench run --isolated --suite sustained --clients 4 --commits 334 --start-at "$T" --run-id s1k
+
+Для 30 минут задайте 1800, для цели не менее 10000 записей по 3334 на
+процесс. --commits останавливает запуск по нижней границе успешных ACK
+записей с возможным превышением на текущие запросы, лимит 24 ч. Подтвердите
+agreed COMMIT после серии по дельтам applied decisions при стабильном
+runtime. Не приравнивайте число ACK к точному числу решений. Не смешивайте
+с fault workload. Оставляйте automatic retention, archive, recovery,
+compaction, durability и штатные deadlines без изменений.
+
+5. Передача владельцем и анализ
+--------------------------------
+
+collect печатает путь к mmdb-benchmark-ID.tar.zst и SHA256. На каждый ID
+перенесите вручную три архива с суммами в отдельные каталоги n1, n2, n3
+на машине анализа. Не перезапишите одноимённые файлы. Нужны infra01, smoke,
+одиночные и параллельные серии, включая частичные отказы. Конфигурацию, SQL,
+PGDATA, WAL, ключи и пароли не передавайте. По умолчанию узлы обозначены
+номерами. Архив содержит структурированные JSONL и manifest SHA256. Сверьте
+внешние контрольные суммы с записанными при сборе. Для анализа достаточно
+python3, zstd и этого исполняемого файла.
+
+    mmdb-bench report --run-id infra01 --inputs n{1,2,3}/mmdb-benchmark-infra01.tar.zst
+    mmdb-bench report --run-id c04 --inputs n{1,2,3}/mmdb-benchmark-c04.tar.zst
+    mmdb-bench compare --inputs n{1,2,3}/mmdb-benchmark-{solo01,c04}.tar.zst
+
+JSON, CSV и Markdown помещаются в новый подкаталог bench-results. Проверяйте
+reconciliation.matches_ack, unknown, drain, sequence и watermark, остаточные
+GRANT, domains, leases и pins. Сверка SQL и согласованных границ частичная.
+Она не доказывает непрерывность каждого исторического RELEASE или отсутствие
+каждого отложенного решения. При наличии точной внутренней тройки используйте
+mmdb-bench verify --run-id c04 --identity ID GRANT_INDEX ALLOCATION
+или runuser -u mmdb-preview -- /etc/mmdb/active/bin/mmdbctl cluster outcome /var/lib/mmdb/initialization/config.json ID GRANT_INDEX ALLOCATION
+с реальными значениями. Только точный ответ подтверждает COMMIT_CONFIRMED
+либо ABORT_CONFIRMED. REVOKED с нулевой sequence учитывается отдельно.
+Отсутствие эффекта не подтверждает ABORT или NO_DECISION_PROVEN. Без точной
+identity сохраняйте UNRESOLVED. Не повторяйте SQL. Дельты proposals включают
+фон до сверки и берутся с трёх отправителей, решения учитываются на одном
+voter после совпадения наблюдений. Метрики стадий — верхние границы корзин
+и средние по узлу. Не суммируйте диски с их разделами и параллельные стадии.
+Код 0 означает выполнение или WARNING, 2 — неверные аргументы, 3 — BLOCKED,
+4 — несовпадение, 5 — частичное выполнение, 130 — прерывание. --json выдаёт
+машиночитаемый результат. Статус команды не означает native или production PASS.
+
+6. Дополнительная матрица и профили
+-----------------------------------
+
+Одна команда run измеряет одну ячейку. Повторите baseline на leader и
+follower, затем по очереди на каждом и одновременно по одному на voter.
+Для concurrency меняйте --clients 1, 2, 4, 8, 16, при необходимости 32.
+Для каждого нового ID выбирайте --workload select (отрицательное чтение PK),
+insert, update, delete, mixed (SELECT и UPDATE), multi (INSERT и UPDATE),
+conflict-update или conflict-insert. Для conflict-update укажите общий T,
+первый voter создаёт общую строку. Для отдельного voter задайте --only 1
+с нужным ID. Для DELETE предпочтителен --attempts. В режиме --duration
+задайте --seed-rows с запасом на весь интервал. Подготовка строк занимает
+время до начала измерения. При исчерпании запаса результат частичный.
+
+Для единственного внешнего генератора нужны три уже доступных доверенных
+SQL endpoint. В RPM SQL слушает 127.0.0.1 на портах 56431, 56432, 56433
+соответственно. Он не предоставляет прямой внешний доступ. Инструмент не
+создаёт прокси или туннелей. Без подготовленных endpoint выберите локальный
+режим. В PGSERVICEFILE опишите три секции v1, v2, v3 с host, port, user=mmdb_user,
+dbname=probe, sslrootcert и passfile. Нужны стандартный TLS verify-full,
+точные SQL SAN и файлы паролей 0600. Не используйте пароли в командной строке.
+
+    printf '%s\n' '["v1","v2","v3"]' > nodes.json
+    export PGSERVICEFILE="$HOME/.pg_service.conf"
+    mmdb-bench run --external nodes.json --isolated --suite concurrency --clients 4 --attempts 1200 --run-id external01
+    mmdb-bench verify --external nodes.json --run-id external01
+    mmdb-bench collect --run-id external01
+
+Для серверных наблюдений выполните inspect до нагрузки и verify после неё
+на каждом voter с тем же ID, соберите их архивы отдельно от генератора.
+Внешний процесс не имеет доступа к административному интерфейсу серверов.
+
+Профиль A — штатный multimaster без дополнительных переменных. B — event
+16/400, fair, point и legacy consensus/completion без reuse. C — тот же
+допуск, fair и point с both/both и reuse. D — B с reuse. E — D с both
+completion. Команда mmdb-bench profile --profile C только печатает настройки.
+Сверяйте env в inspect на каждом узле. У профиля A вывод пустой.
+
+Меняйте профиль без клиентской нагрузки по одному voter. Сверьте can-stop,
+сохраните operation_id из PREPARED, выполняйте следующие шаги только при
+allowed=true и успешном результате предыдущего шага.
+
+    mmdbctl can-stop --json
+    mmdbctl prepare-stop --json
+    read -r -p 'operation_id: ' operation
+    mmdbctl execute-stop --operation-id "$operation" --json
+    systemctl stop mmdb
+    mmdb-bench profile --profile C
+
+Вручную обновите только эти восемь переменных в /etc/mmdb/runtime.conf.
+Для возврата к A удалите только экспериментальные переопределения этих
+восьми переменных. Не меняйте остальные поля, PKI или activation.
+
+    systemctl start mmdb
+    mmdbctl status --json
+    mmdbctl stop-status --operation-id "$operation" --json
+    mmdb-bench inspect --run-id profileC
+
+Требуются READY, quorum и INACTIVE до перехода к следующему voter. При
+UNKNOWN остановитесь и сверяйте ту же операцию через stop-status. Не
+повторяйте мутацию вслепую. Не выполняйте одновременный restart.
+
+Границы отчёта. Серверные дельты до сверки охватывают также фон. Только для
+insert, conflict-insert и multi с тремя локальными генераторами инструмент
+показывает agreed_commits_per_s при совпадении дельт трёх voters, ACK и
+эффектов завершённой серии без UNKNOWN. Для остальных запусков смотрите
+раздельные counters и точные ответы outcome. Не запускайте другие записи
+до сверки. Для раздельных storage и workload используйте разные ID.
+Проверенные архивы должны укладываться в 256 МиБ несжатых событий каждый.
+При долгих испытаниях контролируйте размер events.jsonl. Передавайте архивы
+по доверенному каналу, проверяйте SHA256 до анализа.
