@@ -29,6 +29,7 @@ type Config struct {
 	VariantBTrial                  bool
 	ExecutionTrial                 bool
 	LeaderReadIndex, SingleClosure bool
+	WaitRelease, SecondPublisher   bool
 	OperationalTrial               bool
 	ReleaseFreshnessTrial          bool
 	Identity

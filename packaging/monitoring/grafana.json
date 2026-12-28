@@ -946,6 +946,69 @@
           "expr": "rate(mmdb_consensus_applied_total[5m])"
         }
       ]
+    },
+    {
+      "id": 32,
+      "type": "timeseries",
+      "title": "Повторы receipt и RELEASE, вызовов/с",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 144,
+        "w": 24,
+        "h": 7
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(mmdb_completion_events_total[5m])"
+        }
+      ]
+    },
+    {
+      "id": 33,
+      "type": "timeseries",
+      "title": "Активные обработчики завершения",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 152,
+        "w": 24,
+        "h": 7
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "mmdb_completion_workers_active"
+        }
+      ]
+    },
+    {
+      "id": 34,
+      "type": "timeseries",
+      "title": "Завершение по стадиям, p95 в секундах",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 160,
+        "w": 24,
+        "h": 7
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (instance, stage, le) (rate(mmdb_transaction_stage_duration_seconds_bucket{stage=~\"decision_to_first_receipt|decision_to_second_receipt|second_receipt_to_release|release_to_ack_ipc|ack_ipc_to_close|completion_pass\"}[5m])))"
+        }
+      ]
     }
   ]
 }

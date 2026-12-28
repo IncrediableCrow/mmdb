@@ -525,7 +525,7 @@ func applyWorker(ctx context.Context, m *machine, before func(context.Context), 
 					if current := m.transactions.active; current != "" && current != priorActive && m.transactions.records[current].Grant.Index == entry.GetIndex() {
 						metrics.Add(observability.AppliedGrants, "", 1)
 					}
-					timing.observe(metrics, m.transactions, priorGrant, priorRelease)
+					timing.observe(metrics, m.transactions, priorGrant, priorRelease, m.membership.identity(m.identity))
 					if slots := m.transactions.executionPermissions[m.identity.Member]; slots != priorSlots || priorRelease < m.transactions.floor {
 						var released uint64
 						if priorRelease < m.transactions.floor && !m.transactions.variantB {
@@ -536,6 +536,12 @@ func applyWorker(ctx context.Context, m *machine, before func(context.Context), 
 						}
 						for i, slot := range slots {
 							domains[i].observe(metrics, priorSlots[i], slot, released)
+							if released != 0 && released == slot.Number {
+								metrics.CompletionReleased(i, released)
+							}
+							if slot.Closed != 0 && priorSlots[i].Closed == 0 {
+								metrics.CompletionClosed(i, slot.Number)
+							}
 							if slot.Number != 0 && slot.Revoked == entry.GetIndex() && priorSlots[i].Revoked != slot.Revoked {
 								metrics.Add(observability.ExecutionRevocations, "", 1)
 							}
@@ -584,6 +590,13 @@ func applyWorker(ctx context.Context, m *machine, before func(context.Context), 
 				if r != nil {
 					if metrics != nil {
 						metrics.Add(observability.AppliedKinds, consensusKind(r.command), 1)
+					}
+					if performanceTrace && logger != nil && !m.transactions.variantB && priorActive != "" {
+						kind := consensusKind(r.command)
+						if kind == "receipt" || kind == "decision" || kind == "release" {
+							row := m.transactions.records[priorActive]
+							logger.Info("completion_applied", "index", entry.GetIndex(), "operation", kind, "sequence", row.Sequence, "count", m.transactions.receiptCount(m.membership.identity(m.identity), row), "released", row.Released)
+						}
 					}
 					tracePerformanceCommand(logger, "applied", r.command, entry.GetIndex(), len(entry.GetData()), r.result.Rejection)
 					result.records = append(result.records, *r)

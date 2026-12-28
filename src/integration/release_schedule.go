@@ -37,3 +37,15 @@ func (s *releaseSchedule) attempt(now time.Time, out gcs.TransactionOutcome, mem
 		return "deferred"
 	}
 }
+
+// Ответ на публикацию с двумя receipt позволяет предложить RELEASE сразу.
+// Повторная доставка может дать несколько инициаторов. Любой другой
+// worker вправе продолжить после ограниченного ожидания той же позиции.
+func (s *releaseSchedule) second(now time.Time,out gcs.TransactionOutcome,published bool) string {
+ if s.grant!=out.Grant || s.decision!=out.DecisionIndex {
+  *s=releaseSchedule{grant:out.Grant,decision:out.DecisionIndex,started:now}
+ }
+ if published && out.ReceiptCount==2 {return "publisher"}
+ if now.Sub(s.started)>=releaseFallbackDelay{return "fallback"}
+ return "deferred"
+}

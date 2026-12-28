@@ -109,3 +109,8 @@ groups:
         for: 1m
         annotations:
           summary: Проверьте кворум, выборы и отставание применения Raft
+      - alert: CompletionFallbackFrequent
+        expr: sum by (instance) (rate(mmdb_completion_events_total{event="fallback"}[5m])) > 0.1
+        for: 5m
+        annotations:
+          summary: Проверьте доступность инициатора RELEASE, очередь Raft и задержки применения

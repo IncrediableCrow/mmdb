@@ -280,12 +280,19 @@ var reuseCompletionReceipt = os.Getenv("MMDB_P12_COMPLETION_REUSE") == "1"
 
 func (r *cluster) complete(ctx context.Context, m *memberRuntime, leader *gcs.Service, out gcs.TransactionOutcome, head bool) {
 	start := time.Now()
+	r.metrics.Worker(1)
+	defer r.metrics.Worker(-1)
+	defer func() { r.metrics.Observe("completion_pass", time.Since(start)) }()
 	optimize := reuseCompletionReceipt && out.Decision == gcs.Commit && out.SplitFloor.CaptureGrant != 0 && out.ValidSplitFloor()
 	memo := &m.completionReceipts[out.Sequence%uint64(len(m.completionReceipts))]
 	runtime := leader.OperationalRuntime(m.probe.Origin)
 	if optimize && memo.service == leader && memo.runtime == runtime &&
 		memo.postmaster.Equal(m.start) && memo.proof.Origin == m.probe.Origin {
-		if observed, ok := leader.ObserveCompletionReceipt(ctx, out, memo.proof, runtime); ok {
+		lookup := time.Now()
+		observed, ok := leader.ObserveCompletionReceipt(ctx, out, memo.proof, runtime)
+		r.metrics.Observe("receipt_observation", time.Since(lookup))
+		if ok {
+			r.metrics.Add(observability.CompletionEvents, "reuse", 1)
 			m.probe.ResumeExecution()
 			r.log.Debug("p12_completion_reused", "member", m.spec.ID, "id", out.ID, "receipts", observed.ReceiptCount, "head", head)
 			if observed.Released || observed.ReceiptCount < 2 || !head || out.VariantB && pendingFixtureReleaseHeld() {
@@ -297,9 +304,12 @@ func (r *cluster) complete(ctx context.Context, m *memberRuntime, leader *gcs.Se
 				return
 			}
 			defer w.Close()
-			r.releaseCompletion(ctx, m, leader, w, out, observed, start)
+			r.releaseCompletion(ctx, m, leader, w, out, observed, start, false)
 			return
 		}
+		r.metrics.Add(observability.CompletionEvents, "reuse_rejected", 1)
+	} else if optimize && memo.service != nil {
+		r.metrics.Add(observability.CompletionEvents, "memo_invalid", 1)
 	}
 
 	w, err := remoteapply.Open(m.probe.Client.PostgreSQL, leader)
@@ -342,6 +352,11 @@ func (r *cluster) complete(ctx context.Context, m *memberRuntime, leader *gcs.Se
 			return
 		}
 		runtime = leader.OperationalRuntime(m.probe.Origin)
+		if m.lastPublication == out.DecisionIndex {
+			r.metrics.Add(observability.CompletionEvents, "repeat_receipt", 1)
+		}
+		m.lastPublication = out.DecisionIndex
+		r.metrics.Add(observability.CompletionEvents, "publish", 1)
 		receiptStarted := time.Now()
 		proof, committed, err := w.PublishReceipt(ctx, out.ID)
 		r.metrics.Observe("receipt", time.Since(receiptStarted))
@@ -368,11 +383,21 @@ func (r *cluster) complete(ctx context.Context, m *memberRuntime, leader *gcs.Se
 	if !head || out.VariantB && pendingFixtureReleaseHeld() || optimize && receiptResult.ReceiptCount < 2 {
 		return
 	}
-	r.releaseCompletion(ctx, m, leader, w, out, receiptResult, start)
+	r.releaseCompletion(ctx, m, leader, w, out, receiptResult, start, true)
 }
 
-func (r *cluster) releaseCompletion(ctx context.Context, m *memberRuntime, leader *gcs.Service, w *remoteapply.Worker, out, receiptResult gcs.TransactionOutcome, start time.Time) {
-	if coordinateRelease && out.Decision == gcs.Commit && out.SplitFloor.CaptureGrant != 0 && out.ValidSplitFloor() {
+func (r *cluster) releaseCompletion(ctx context.Context, m *memberRuntime, leader *gcs.Service, w *remoteapply.Worker, out, receiptResult gcs.TransactionOutcome, start time.Time, published bool) {
+	if leader.SecondPublisher() && out.Decision == gcs.Commit && out.ValidSplitFloor() && out.SplitFloor.CaptureGrant != 0 && !out.VariantB {
+		if receiptResult.Released || receiptResult.ReceiptCount < 2 {
+			r.metrics.Add(observability.CompletionEvents, "skip", 1)
+			return
+		}
+		action := m.releaseSchedule.second(time.Now(), receiptResult, published)
+		r.metrics.Add(observability.CompletionEvents, action, 1)
+		if action == "deferred" {
+			return
+		}
+	} else if coordinateRelease && out.Decision == gcs.Commit && out.SplitFloor.CaptureGrant != 0 && out.ValidSplitFloor() {
 		hint, err := leader.ReleaseHint(ctx, out)
 		if err == nil {
 			if hint.Released {
@@ -388,6 +413,11 @@ func (r *cluster) releaseCompletion(ctx context.Context, m *memberRuntime, leade
 			}
 		}
 	}
+	if m.lastRelease == out.DecisionIndex {
+		r.metrics.Add(observability.CompletionEvents, "repeat_release", 1)
+	}
+	m.lastRelease = out.DecisionIndex
+	r.metrics.Add(observability.CompletionEvents, "release_call", 1)
 	releaseStarted := time.Now()
 	done, err := w.ReleaseAfterReceipt(ctx, out.ID, receiptResult)
 	r.metrics.Observe("release", time.Since(releaseStarted))

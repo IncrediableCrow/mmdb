@@ -37,31 +37,32 @@ type packet struct {
 }
 
 type memberRuntime struct {
-	releaseSchedule         releaseSchedule
-	completionReceipts      [2]completionReceipt
-	spec                    Member
-	node                    atomic.Pointer[gcs.Service]
-	archiveIndex            atomic.Pointer[gcs.OutcomeArchiveIndex]
-	freshness               atomic.Pointer[runtimeFreshness]
-	pgStopped               atomic.Bool
-	pgOnline                atomic.Bool
-	pgOwned                 bool // runtime отвечает за остановку PostgreSQL после успешной привязки
-	retentionAdmissionHeld  atomic.Uint32
-	retentionPreparationEnd atomic.Pointer[time.Time]
-	autoRestore             bool
-	fallback                fallbackStatus
-	nextRestore             time.Time
-	nextStart               time.Time
-	archiveStartupRetry     bool
-	mu                      sync.Mutex
-	store                   *storage.Store
-	probe                   *adapter.Probe
-	closeProbe              context.CancelFunc
-	probeDone               <-chan error
-	controller              *recovery.Controller
-	db                      *sql.DB
-	start                   time.Time
-	last                    recovery.Status
+	lastPublication, lastRelease uint64
+	releaseSchedule              releaseSchedule
+	completionReceipts           [2]completionReceipt
+	spec                         Member
+	node                         atomic.Pointer[gcs.Service]
+	archiveIndex                 atomic.Pointer[gcs.OutcomeArchiveIndex]
+	freshness                    atomic.Pointer[runtimeFreshness]
+	pgStopped                    atomic.Bool
+	pgOnline                     atomic.Bool
+	pgOwned                      bool // runtime отвечает за остановку PostgreSQL после успешной привязки
+	retentionAdmissionHeld       atomic.Uint32
+	retentionPreparationEnd      atomic.Pointer[time.Time]
+	autoRestore                  bool
+	fallback                     fallbackStatus
+	nextRestore                  time.Time
+	nextStart                    time.Time
+	archiveStartupRetry          bool
+	mu                           sync.Mutex
+	store                        *storage.Store
+	probe                        *adapter.Probe
+	closeProbe                   context.CancelFunc
+	probeDone                    <-chan error
+	controller                   *recovery.Controller
+	db                           *sql.DB
+	start                        time.Time
+	last                         recovery.Status
 }
 
 type cluster struct {
@@ -157,6 +158,17 @@ func (r *cluster) startGCS(m *memberRuntime) error {
 	}
 	raftDir := r.c.memberPath(m.spec, "raft")
 	cfg := gcs.Config{Identity: r.c.id(m.spec), VariantBTrial: r.executionTrial && os.Getenv("MMDB_P123_PENDING") == "1", ExecutionTrial: r.executionTrial, OperationalTrial: r.c.Dynamic && os.Getenv("MMDB_ATOMIC_AUTO_TRIAL") == "1", ReleaseFreshnessTrial: r.c.Dynamic && os.Getenv("MMDB_RELEASE_FRESHNESS_TRIAL") == "1", StorageTrial: true, ForwardTransactions: r.c.Node != nil, TransactionTimeout: r.c.timeout(), Logger: r.log}
+	switch os.Getenv("MMDB_COMPLETION_MODE") {
+	case "", "legacy":
+	case "notify":
+		cfg.WaitRelease = true
+	case "second":
+		cfg.SecondPublisher = true
+	case "both":
+		cfg.WaitRelease, cfg.SecondPublisher = true, true
+	default:
+		return fmt.Errorf("неверный MMDB_COMPLETION_MODE")
+	}
 	switch os.Getenv("MMDB_CONSENSUS_MODE") {
 	case "", "legacy":
 	case "index":

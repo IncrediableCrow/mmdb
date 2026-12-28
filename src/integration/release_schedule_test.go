@@ -27,3 +27,26 @@ func TestReleaseScheduleBoundedFallback(t *testing.T) {
 	out.DecisionIndex++
 	check(now.Add(time.Second), 1, "deferred")
 }
+
+func TestSecondPublisherFallback(t *testing.T) {
+	var s releaseSchedule
+	start := time.Now()
+	out := gcs.TransactionOutcome{Grant: gcs.GrantToken{Index: 100}, DecisionIndex: 101, ReceiptCount: 2}
+	if s.second(start, out, true) != "publisher" {
+		t.Fatal("нет немедленной попытки")
+	}
+	if s.second(start, out, false) != "deferred" {
+		t.Fatal("повтор по memo")
+	}
+	out.ReceiptCount = 3
+	if s.second(start.Add(releaseFallbackDelay-1), out, true) != "deferred" {
+		t.Fatal("преждевременный дубль")
+	}
+	if s.second(start.Add(releaseFallbackDelay), out, true) != "fallback" {
+		t.Fatal("ожидание недоступного участника")
+	}
+	out.DecisionIndex++
+	if s.second(start.Add(time.Second), out, false) != "deferred" {
+		t.Fatal("перенос ожидания")
+	}
+}

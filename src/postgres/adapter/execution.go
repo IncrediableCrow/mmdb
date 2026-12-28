@@ -507,6 +507,9 @@ func (p *Probe) serveExecution(ctx context.Context, conn *net.UnixConn, reader *
 			started := time.Now()
 			ack, done := context.WithTimeout(ctx, 4500*time.Millisecond)
 			var progress remoteapply.ACKProgress
+			if peer := p.Leader(); peer != nil {
+				peer.WaitForReleaseHint(ack, live.ID)
+			}
 			confirmed := p.clientACK(ack, live.ID, &progress)
 			waitError := ack.Err()
 			p.Metrics.Observe("ack_evidence", time.Since(started))
@@ -531,6 +534,7 @@ func (p *Probe) serveExecution(ctx context.Context, conn *net.UnixConn, reader *
 				_, err := fmt.Fprintf(conn, "P9/1 ACK %s %d\n", live.ID, xid)
 				if err == nil {
 					p.Metrics.Add(observability.Completion, "written", 1)
+					p.Metrics.CompletionACK(int(token.Domain)-1, token.Allocation)
 				} else {
 					p.Metrics.Add(observability.Completion, "write_failed", 1)
 					p.Metrics.Add(observability.Unknown, "ipc_response", 1)

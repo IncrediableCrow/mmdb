@@ -87,7 +87,7 @@ type slotTiming struct {
 	first                   bool
 }
 
-func (t *slotTiming) observe(metrics *observability.Recorder, s *transactionState, oldGrant, oldFloor uint64) {
+func (t *slotTiming) observe(metrics *observability.Recorder, s *transactionState, oldGrant, oldFloor uint64, id Identity) {
 	if s.variantB {
 		return
 	}
@@ -111,12 +111,7 @@ func (t *slotTiming) observe(metrics *observability.Recorder, s *transactionStat
 	if t.decision.IsZero() {
 		t.decision = time.Now()
 	}
-	count := 0
-	for _, proof := range row.Receipts {
-		if proof.ID != "" {
-			count++
-		}
-	}
+	count := s.receiptCount(id, row)
 	if count > 0 && !t.first {
 		t.first = true
 		metrics.Observe("decision_to_first_receipt", time.Since(t.decision))
