@@ -26,6 +26,8 @@ type Identity struct {
 }
 
 type Config struct {
+	// Канал ёмкости один принадлежит локальному worker и никогда не закрывается.
+	CompletionWake                 chan<- struct{}
 	VariantBTrial                  bool
 	ExecutionTrial                 bool
 	LeaderReadIndex, SingleClosure bool

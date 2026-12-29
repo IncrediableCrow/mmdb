@@ -31,6 +31,12 @@ class Bench(unittest.TestCase):
                      ["run","--isolated","--duration","3","--attempts","2"]):
             self.assertEqual(self.cli(*args).returncode,2)
 
+    def test_packages(self):
+        old,new=(infra.PACKAGES[f"0.1.0-0.{v}.p13.el10"] for v in (20,21))
+        self.assertNotEqual(old,new)
+        self.assertIsNone(infra.PACKAGES.get("0.1.0-0.22.p13.el10"))
+        self.assertNotIn("MMDB_COMPLETION_WAKE",infra.profile("C"))
+
     def test_profile(self):
         self.assertEqual(infra.profile("A"),{})
         self.assertEqual(infra.profile("C")["MMDB_CONSENSUS_MODE"],"both")

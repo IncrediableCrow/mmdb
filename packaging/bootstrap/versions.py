@@ -13,13 +13,17 @@ COMPATIBILITY = ("postgres_version", "hook_abi", "patch_set", "architecture",
                  "postgres_source_sha256", "version_manifest_sha256",
                  "server_sha256", "extension_sha256")
 
+WAKE_PAIR = ("0.1.0-0.20.p13.el10", "0.1.0-0.21.p13.el10")
 CONTROLLERS = {
+    WAKE_PAIR[0]: "b2ab4a4105026918315297d134c69fb411a5feb0acb011247cacbfb06303f472",
+    WAKE_PAIR[1]: "fbff25601767c503f1c57cc1c975aa7e01c1ab8a14d4918e7896c69d524d08e5",
     "0.1.0-0.7.p13.el10": "cd8832f27c8e80a4943f57ec09285bf80c21717142528cb3003cf094f25f79df",
     "0.1.0-0.8.p13.el10": "7160a56ac75dace92342ef7df6a5abd9a87553871f56d4bf3025cdb572e4ed1b",
     "0.1.0-0.9.p13.el10": "845cae0b7c9d43d7700a2f0040fe529bb4b1b1c9cff168cb3a7073d50da312ac",
     "0.1.0-0.10.p13.el10": "7af98e068e7961882eb619bff5964effb6f0232183360c20603e720ab6369bbb",
 }
 UPGRADE_PAIRS = {
+    WAKE_PAIR,
     ("0.1.0-0.7.p13.el10", "0.1.0-0.8.p13.el10"),
     ("0.1.0-0.8.p13.el10", "0.1.0-0.9.p13.el10"),
     ("0.1.0-0.9.p13.el10", "0.1.0-0.10.p13.el10"),
@@ -79,10 +83,13 @@ def compare(old, target):
     # Только фактически проверенные пары и exact controller identities.
     require((old.name, target.name) in UPGRADE_PAIRS or (target.name, old.name) in UPGRADE_PAIRS,
             "UNQUALIFIED_RUNTIME_PAIR")
+    extension = ("9d0e746e869593e97fec94fb53eadfd25de67551c1e961cb8d15216936aee0c6"
+                 if (old.name, target.name) in (WAKE_PAIR, WAKE_PAIR[::-1])
+                 else "b51142c83917f14ca54ccd77b1433e4b59fc0eafa142ce3c4f39cfe8286d3a47")
     require(prior["controller_sha256"] == CONTROLLERS[old.name]
             and next_["controller_sha256"] == CONTROLLERS[target.name]
             and prior["server_sha256"] == "b6c3b51aaedd22ab92a3c8481535bc3547657756c1dc8ca282a450ba1b8869fd"
-            and prior["extension_sha256"] == "b51142c83917f14ca54ccd77b1433e4b59fc0eafa142ce3c4f39cfe8286d3a47",
+            and prior["extension_sha256"] == extension,
             "UNQUALIFIED_RUNTIME_ARTIFACT")
     return {"source_controller_sha256": prior["controller_sha256"],
             "target_controller_sha256": next_["controller_sha256"],

@@ -37,6 +37,7 @@ type packet struct {
 }
 
 type memberRuntime struct {
+	completionWake               chan struct{}
 	lastPublication, lastRelease uint64
 	releaseSchedule              releaseSchedule
 	completionReceipts           [2]completionReceipt
@@ -158,6 +159,7 @@ func (r *cluster) startGCS(m *memberRuntime) error {
 	}
 	raftDir := r.c.memberPath(m.spec, "raft")
 	cfg := gcs.Config{Identity: r.c.id(m.spec), VariantBTrial: r.executionTrial && os.Getenv("MMDB_P123_PENDING") == "1", ExecutionTrial: r.executionTrial, OperationalTrial: r.c.Dynamic && os.Getenv("MMDB_ATOMIC_AUTO_TRIAL") == "1", ReleaseFreshnessTrial: r.c.Dynamic && os.Getenv("MMDB_RELEASE_FRESHNESS_TRIAL") == "1", StorageTrial: true, ForwardTransactions: r.c.Node != nil, TransactionTimeout: r.c.timeout(), Logger: r.log}
+	cfg.CompletionWake = m.completionWake
 	switch os.Getenv("MMDB_COMPLETION_MODE") {
 	case "", "legacy":
 	case "notify":
@@ -635,7 +637,18 @@ func Run(ctx context.Context, c Config) (result error) {
 	_ = level.UnmarshalText([]byte(c.LogLevel))
 	r := &cluster{metrics: observability.FromContext(ctx), managed: managed, executionTrial: execution, exactReadAuthority: stamp.Patch.ABI == 5, runtimeIncarnation: rand.Text(), ctx: ctx, stop: stop, c: c, init: installed, network: make(chan packet, 512), log: slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: level}))}
 	for _, spec := range c.peers() {
-		r.members = append(r.members, &memberRuntime{spec: spec})
+		m := &memberRuntime{spec: spec}
+		switch os.Getenv("MMDB_COMPLETION_WAKE") {
+		case "", "off":
+		case "event":
+			if execution && os.Getenv("MMDB_P123_PENDING") != "1" {
+				m.completionWake = make(chan struct{}, 1)
+			}
+		default:
+			stop()
+			return fmt.Errorf("неверный MMDB_COMPLETION_WAKE")
+		}
+		r.members = append(r.members, m)
 	}
 	if c.Node != nil {
 		peer, err := newPeerNetwork(r)

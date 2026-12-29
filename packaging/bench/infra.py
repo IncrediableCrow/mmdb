@@ -18,7 +18,10 @@ from pathlib import Path
 
 NA = "NOT_OBSERVED"
 ACTIVE = Path("/etc/mmdb/active")
-RPM = "4d170faf47fe5f51180f5454e5b6783889b1bb19fbf9c7ba189bf19a6676d632"
+PACKAGES = {
+    "0.1.0-0.21.p13.el10": "ab89f970165da152fa0f4d9111e0a7f87dde7b2b8f756d652b9a1cefba19044c",
+    "0.1.0-0.20.p13.el10": "4d170faf47fe5f51180f5454e5b6783889b1bb19fbf9c7ba189bf19a6676d632",
+}
 KEYS = "ADMISSION_MODE ADMISSION_QUEUE ADMISSION_MIN_MS FINALIZE_MODE INSERT_CERTIFICATION CONSENSUS_MODE P12_COMPLETION_REUSE COMPLETION_MODE".split()
 
 
@@ -167,7 +170,9 @@ def inspect(a,c):
         observed=bool(read("/proc/"+pid+"/environ"))
         for row in read("/proc/"+pid+"/environ").split("\0"):
             k,_,v=row.partition("=")
-            if k in profile("B") or k in ("MMDB_P123_PENDING","MMDB_P12_WITNESS_WAIT","MMDB_P12_RELEASE_COORDINATION"):
+            if k=="MMDB_COMPLETION_WAKE":
+                env[k]=v if v in ("event","off") else "INVALID"
+            elif k in profile("B") or k in ("MMDB_P123_PENDING","MMDB_P12_WITNESS_WAIT","MMDB_P12_RELEASE_COORDINATION"):
                 env[k]=v if re.fullmatch("legacy|fair|event|point|relation|index|closure|both|notify|second|[0-9]{1,5}",v) else "INVALID"
     provenance=json.loads(read(ACTIVE/"build-provenance.json") or "{}")
     version=command("rpm","-q","mmdb-runtime-p13")
@@ -180,7 +185,11 @@ def inspect(a,c):
     check("cgroup2",Path("/sys/fs/cgroup/cgroup.controllers").exists())
     check("clock",command("timedatectl","show","-p","NTPSynchronized","--value")=="yes","WARNING")
     check("environment",kind not in ("unknown","emulation"),"WARNING")
-    check("runtime",ACTIVE.resolve().name=="0.1.0-0.20.p13.el10" and provenance.get("hook_abi")==5 and provenance.get("postgres_version")=="18.4")
+    active_version=ACTIVE.resolve().name
+    expected=PACKAGES.get(active_version)
+    check("completion_wake",env.get("MMDB_COMPLETION_WAKE","off") in
+          (("off","event") if active_version=="0.1.0-0.21.p13.el10" else ("off",)))
+    check("runtime",bool(expected) and provenance.get("hook_abi")==5 and provenance.get("postgres_version")=="18.4")
     check("deps",all(shutil.which(x) for x in ("zstd","openssl","ip","findmnt","getent")))
     if a.no_ssh:
         check("ssh_absent",not any(shutil.which(x) for x in ("ssh","sshd","scp","sftp")))
@@ -193,7 +202,7 @@ def inspect(a,c):
         for key,path in (("extension_sha256","pg/lib/postgresql/mmdb.so"),("server_sha256","pg/bin/postgres"),("controller_sha256","bin/mmdbctl")):
             check(key,(ACTIVE/path).is_file() and sha(ACTIVE/path)==provenance.get(key))
     if a.rpm:
-        check("rpm_sha256",sha(a.rpm)==RPM)
+        check("rpm_sha256",sha(a.rpm)==expected)
     if c:
         check("service_env",observed,"WARNING")
         check("variant_a",env.get("MMDB_P123_PENDING")!="1")
@@ -235,7 +244,7 @@ def inspect(a,c):
     return dict(checks=checks,profile=c["profile"] if c else NA,environment=kind,
                 virtualization=virt or NA,os=osr["ID"],release=osr["VERSION_ID"],
                 kernel=platform.release(),arch=platform.machine(),cpu_model=next((l.split(":")[1].strip() for l in read("/proc/cpuinfo").splitlines() if l.startswith("model name")),NA),
-                cpus=os.cpu_count(),available=len(os.sched_getaffinity(0)),rpm=version or NA,verified_sha256=RPM if checks.get("rpm_sha256")=="PASS" else NA,
+                cpus=os.cpu_count(),available=len(os.sched_getaffinity(0)),rpm=version or NA,active_version=active_version if expected else NA,verified_sha256=expected if checks.get("rpm_sha256")=="PASS" else NA,
                 build={k:provenance.get(k,NA) for k in sorted(versions)},
                 env=env if observed else NA,resources=system(),filesystems=filesystems(c) if c else NA)
 

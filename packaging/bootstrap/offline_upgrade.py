@@ -405,7 +405,8 @@ def run(args, agent, config, source, target, artifacts):
                         raise
                 require(time.monotonic() < deadline, "UPGRADE_SNAPSHOT_REQUIRED")
                 time.sleep(.25)
-            if (source.name, target.name) in (("0.1.0-0.9.p13.el10", "0.1.0-0.8.p13.el10"),
+            if (source.name, target.name) in (("0.1.0-0.21.p13.el10", "0.1.0-0.20.p13.el10"),
+                                               ("0.1.0-0.9.p13.el10", "0.1.0-0.8.p13.el10"),
                                                ("0.1.0-0.10.p13.el10", "0.1.0-0.9.p13.el10")):
                 # При несовместимости ещё ни один STOPPED proof не выдан.
                 verify_rollback_window_before_stop(agent, config, target, lease, release)

@@ -28,6 +28,17 @@ func (r *cluster) work(m *memberRuntime) {
 		select {
 		case <-r.ctx.Done():
 			return
+		case <-m.completionWake:
+			// Единственный worker повторяет полную проверку под тем же mutex.
+			// Recovery и запуск обслуживаются прежним таймером.
+			m.mu.Lock()
+			if r.ctx.Err() == nil && m.last.Phase == recovery.Ready && m.db != nil && !m.pgStopped.Load() && m.fallback.Plan == nil && !m.archiveStartupRetry {
+				ctx, cancel := context.WithTimeout(r.ctx, r.c.timeout())
+				r.metrics.Add(observability.CompletionEvents, "wake", 1)
+				r.advance(ctx, m)
+				cancel()
+			}
+			m.mu.Unlock()
 		case <-tick.C:
 			ctx, cancel := context.WithTimeout(r.ctx, r.c.timeout())
 			m.mu.Lock()

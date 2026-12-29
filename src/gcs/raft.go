@@ -708,7 +708,9 @@ func (l *loop) finishApply(result appliedBatch) error {
 		delete(l.results, id)
 	}
 	l.applied, l.lastApply = result.index, result.duration
+	sequence, floor := l.transactions.sequence, l.transactions.floor
 	l.transactions = result.transactions
+	l.service.config.wakeCompletion(sequence, floor, l.transactions.sequence, l.transactions.floor)
 	l.publishFinalizationChange(before, result.snapshot != nil)
 	l.publishAdmissionChange(result.snapshot != nil)
 

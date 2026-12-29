@@ -195,8 +195,8 @@ server, extension и runtime, manifest PostgreSQL 18.4, hook ABI 5, protocol
 отдельная квалификация. Native systemd qualification остаётся открытой.
 
 Локально подтверждены exact offline pairs 0.7↔0.8, 0.8↔0.9 и 0.9↔0.10
-с одинаковыми PostgreSQL 18.4/ABI 5 artifacts. Для управления новой
-парой используется CLI установленной версии 0.10 по versioned prefix.
+с одинаковыми PostgreSQL 18.4/ABI 5 artifacts. Для пары 0.9↔0.10
+используется CLI установленной версии 0.10 по versioned prefix.
 Перед rollback 0.9→0.8 или 0.10→0.9 управляющий компонент проверяет старым reader
 immutable snapshot/WAL и archive в согласованном STOP_ALLOWED окне,
 до остановки участников. Если архив содержит `maintenance-restart-close`,
@@ -207,18 +207,30 @@ upgrade lease командой `upgrade --cancel` на координаторе,
 не активируется. История не переписывается. Native qualification
 и rollback частично опубликованных установок остаются отдельными границами.
 
+Следующий пример относится только к экспериментальной паре 0.20↔0.21
+для x86_64. Используйте контроллер 0.21 в обоих направлениях.
+Контрольные суммы runtime RPM
+
+- 0.20 `4d170faf47fe5f51180f5454e5b6783889b1bb19fbf9c7ba189bf19a6676d632`
+- 0.21 `ab89f970165da152fa0f4d9111e0a7f87dde7b2b8f756d652b9a1cefba19044c`
+
+При rollback до выдачи STOPPED контроллер проверяет, что читатель
+0.20 открывает изолированное представление текущего состояния. При
+отказе остановите переход и сохраните диагностику. Не подменяйте
+postgres_prefix, CURRENT или active вручную.
+
 На каждом сервере установите новый пакет рядом с прежним через
 `rpm -i`, предварительно установив его runtime dependencies.
 `rpm -U` может удалить прежний versioned prefix. Для side-by-side
 установки не используйте автоматическую замену NEVR через DNF.
 
 ```sh
-sudo rpm -i ./mmdb-runtime-p13-0.1.0-0.10.p13.el10."$(uname -m)".rpm
-/opt/mmdb-p13/0.1.0-0.10.p13.el10/bin/mmdbctl versions --json
+sudo rpm -i ./mmdb-runtime-p13-0.1.0-0.21.p13.el10."$(uname -m)".rpm
+/opt/mmdb-p13/0.1.0-0.21.p13.el10/bin/mmdbctl versions --json
 ```
 
-Для перехода 0.9↔0.10 административный CLI вызывается из установленного
-prefix 0.10 в обоих направлениях.
+Для перехода 0.20↔0.21 административный CLI вызывается из установленного
+prefix 0.21 в обоих направлениях.
 Ниже `ctl` обозначает этот путь. Все стадии выполняются локально на
 каждом сервере под root. Management plane при полной остановке runtime
 недоступен, поэтому внешняя инфраструктура передаёт между серверами
@@ -226,8 +238,8 @@ prefix 0.10 в обоих направлениях.
 требуются.
 
 ```sh
-ctl=/opt/mmdb-p13/0.1.0-0.10.p13.el10/bin/mmdbctl
-sudo "$ctl" upgrade --check --to 0.1.0-0.10.p13.el10 --json > checked.json
+ctl=/opt/mmdb-p13/0.1.0-0.21.p13.el10/bin/mmdbctl
+sudo "$ctl" upgrade --check --to 0.1.0-0.21.p13.el10 --json > checked.json
 ```
 
 Каждый из трёх результатов содержит `proof`. Соберите соответствующий
@@ -239,7 +251,7 @@ Python 3:
 python3 -c 'import json,sys; print(json.dumps([json.load(open(p))["proof"] for p in sys.argv[1:]]))'     checked-1.json checked-2.json checked-3.json > checked-all.json
 ```
 
-1. На одном voter выполните `sudo "$ctl" upgrade --prepare --to 0.1.0-0.10.p13.el10 --proofs checked-all.json --json`.
+1. На одном voter выполните `sudo "$ctl" upgrade --prepare --to 0.1.0-0.21.p13.el10 --proofs checked-all.json --json`.
    Полученный `operation_id` передайте двум другим voters, которые выполняют
    ту же команду с `--operation-id ID`. Согласованный drain закрывает новые
    execution permissions, завершая существующие immutable obligations.
@@ -249,7 +261,7 @@ python3 -c 'import json,sys; print(json.dumps([json.load(open(p))["proof"] for p
    После остановки проверяются runtime lock, отсутствие postmaster,
    согласованный snapshot и committed WAL suffix, exact lease и RELEASE.
 3. Соберите три `STOPPED` proof в `stopped-all.json`.
-   На каждом сервере выполните `sudo "$ctl" upgrade --to 0.1.0-0.10.p13.el10 --proofs stopped-all.json --json`.
+   На каждом сервере выполните `sudo "$ctl" upgrade --to 0.1.0-0.21.p13.el10 --proofs stopped-all.json --json`.
    Публикация installation record, внутренней конфигурации и active
    выполняется под persistent mask. Повтор продолжает тот же переход.
 4. Соберите три `INSTALLED` proof в `installed-all.json`.
@@ -272,7 +284,7 @@ lease, затем на остальных. Если часть voters уже о�
 продолжайте согласованную операцию.
 
 После полного запуска допускается проверка обратного перехода к исходной
-версии: `sudo "$ctl" rollback --check --to 0.1.0-0.9.p13.el10 --json`.
+версии: `sudo "$ctl" rollback --check --to 0.1.0-0.20.p13.el10 --json`.
 Для rollback используются те же стадии и evidence с командой
 `rollback` и прежним target. Смена программы сохраняет пользовательские
 данные и согласованные COMMIT. Rollback частично опубликованного
@@ -1056,6 +1068,29 @@ INSERT INTO public.accounts (id, shard, amount) VALUES (1001, 1, 100);
 * `both` включает оба эксперимента. Режим с ожидающим предшественником не использует эти оптимизации.
 
 В `mmdbctl diagnostics --json` и `mmdbctl metrics` при включённом мониторинге проверьте `mmdb_consensus_events_total`. Метки read_authority и apply_authority учитывают вызовы, index_success и index_unknown — исходы ReadIndex, duplicate_close — пропущенные дубли либо уже сменившийся токен. Длительность локального ожидания в секундах отражает stage=data_barrier. Суммируйте `mmdb_consensus_proposals_total` по отправителям. Для `mmdb_consensus_applied_total` выбирайте одну реплику, так как каждая применяет общий журнал, включая отклонённые команды. При росте index_unknown проверьте выборы, доступность большинства и отставание apply. Не повторяйте пользовательский SQL при неизвестном результате.
+
+### Событийное пробуждение обработчика completion
+
+В версии 0.21 настройка `MMDB_COMPLETION_WAKE=event` для Variant A
+включает локальную подсказку обработчику при изменении согласованной
+последовательности или границы RELEASE. Пустое значение и `off` оставляют
+периодический режим. Настройка независима от `MMDB_COMPLETION_MODE`.
+Пример отдельного дополнения systemd для уже обновлённого кластера
+
+```ini
+[Service]
+Environment=MMDB_COMPLETION_WAKE=event
+```
+
+Применяйте дополнение при плановом поочерёдном перезапуске с возвратом
+каждого участника в READY перед следующим. Для возврата к обычному режиму
+уберите дополнение и повторите процедуру. Перед rollback уберите настройку.
+Подсказки могут объединяться. Обработчик по-прежнему проверяет состояние
+и использует таймер 75 мс. Число дополнительных проходов видно в
+`mmdb_completion_events_total{event="wake"}`, интервалы в
+`mmdb_transaction_stage_duration_seconds` с меткой `stage`. Пробуждение
+не означает ни записи receipt, ни подтверждения клиенту. Ранний проход
+может добавить работу при опоздании локальной фиксации.
 
 ### Управление завершением транзакций
 

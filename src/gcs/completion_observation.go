@@ -79,3 +79,16 @@ func (s *Service) WaitForReleaseHint(ctx context.Context, id protocol.Transactio
 		}
 	}
 }
+
+// Смена позиции лишь ускоряет следующий штатный проход. Сама подсказка
+// не удостоверяет решение, применимость receipt или доступность READY.
+func (c *Config) wakeCompletion(oldSequence, oldFloor, sequence, floor uint64) {
+	if c.CompletionWake == nil || !c.ExecutionTrial || c.VariantBTrial ||
+		(sequence == oldSequence && floor == oldFloor) {
+		return
+	}
+	select {
+	case c.CompletionWake <- struct{}{}:
+	default:
+	}
+}
