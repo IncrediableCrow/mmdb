@@ -102,6 +102,22 @@ class Bench(unittest.TestCase):
                      ["run","--isolated","--duration","3","--attempts","2"]):
             self.assertEqual(self.cli(*args).returncode,2)
 
+    def test_retention_runtime_inspection(self):
+        def command(*args,**kwargs):
+            return "42" if args[:2]==("systemctl","show") else ""
+
+        for version,mode,expected in [(20,"batch","BLOCKED"),(21,"batch","BLOCKED"),
+                                      (22,"batch","PASS"),(22,"invalid-secret","BLOCKED")]:
+            active=self.dst/f"0.1.0-0.{version}.p13.el10"
+            env=f"MMDB_CHECKPOINT_VALIDATION={mode}\0MMDB_RETENTION_RECHECK=event\0"
+            with self.subTest(version=version,mode=mode), patch.multiple(
+                    infra,ACTIVE=active,command=command,system=lambda:{},
+                    read=lambda path:env if str(path)=="/proc/42/environ" else ""):
+                data=infra.inspect(SimpleNamespace(no_ssh=False,rpm=None),None)
+                self.assertEqual(data["checks"]["checkpoint_validation"],expected)
+                self.assertEqual(data["checks"]["retention_recheck"],"PASS" if version==22 else "BLOCKED")
+                self.assertNotIn("invalid-secret",json.dumps(data))
+
     def test_packages(self):
         old,new=(infra.PACKAGES[f"0.1.0-0.{v}.p13.el10"] for v in (20,21))
         self.assertNotEqual(old,new)
