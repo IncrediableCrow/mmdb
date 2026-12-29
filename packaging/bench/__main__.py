@@ -37,6 +37,11 @@ def parse():
     p.add_argument("--workload",choices=loadgen.WORK,default="insert")
     p.add_argument("--rate",type=float,help="плановая интенсивность на генератор, запросов/с")
     p.add_argument("--seed-rows",type=int,help="запас строк для DELETE по времени")
+    p.add_argument("--prepare-budget",type=int,default=90,help="лимит подготовки в секундах до границы старта")
+    p.add_argument("--resume-prepare",action="store_true",help="продолжить только незапущенную серию по журналу")
+    p.add_argument("--prepare-only",action="store_true",help="подготовить данные и сохранить ready.json без нагрузки")
+    p.add_argument("--ready-files",nargs=3,type=Path,help="три файла готовности одной серии")
+    p.add_argument("--all-voters",action="store_true",help="ожидать строки трёх узлов для mixed, update, delete")
     p.add_argument("--start-at",type=int,help="согласованная секунда Unix UTC")
     g=p.add_mutually_exclusive_group()
     g.add_argument("--attempts",type=int,help="число попыток на генератор")
@@ -50,6 +55,8 @@ def parse():
         return a
     if a.action=="compare" and not a.inputs:
         p.error("нужны --inputs")
+    if (a.prepare_only or a.resume_prepare or a.all_voters) and (not a.run_id or a.action not in ("run","smoke")):
+        p.error("нужны run или smoke с явным --run-id")
     if not a.run_id:
         if a.action in ("verify","report","collect"):
             p.error("нужен --run-id")
@@ -62,6 +69,12 @@ def parse():
     for value,limit in [(a.attempts,500000),(a.duration,86400),(a.commits,100000),(a.samples,100 if a.action=="network" else 1000),(a.rate,100000)]:
         if value is not None and not 0<value<=limit:
             p.error("значение вне допустимого диапазона")
+    if not 1<=a.prepare_budget<=86400:
+        p.error("бюджет подготовки 1..86400 секунд")
+    if a.all_voters and (not a.start_at or a.external or a.only or a.workload not in ("mixed","update","delete")):
+        p.error("--all-voters требует локальную синхронную серию mixed, update или delete")
+    if a.ready_files and (not a.resume_prepare or not a.start_at or a.external or a.only or a.prepare_only):
+        p.error("--ready-files требует локальные --resume-prepare и --start-at")
     if a.action in ("smoke","run"):
         if not a.isolated:
             p.error("для записи нужен --isolated")
@@ -109,9 +122,20 @@ def main():
     lock=threading.Lock()
     action=a.action
     with (out/"events.jsonl").open("x",buffering=1) as stream:
+        synced=[False]
         def emit(row):
             with lock:
                 print(json.dumps(dict(row,stamp=time.time(),source=node,run=a.run_id),allow_nan=False),file=stream)
+                if row["event"] in ("intent","seed","reserved","window","ready"):
+                    os.fsync(stream.fileno())
+                    if row["event"] in ("reserved","window","intent") and not synced[0]:
+                        for path in (out,root,a.out):
+                            fd=os.open(path,os.O_DIRECTORY)
+                            try:
+                                os.fsync(fd)
+                            finally:
+                                os.close(fd)
+                        synced[0]=True
         try:
             if action in ("smoke","run","storage"):
                 binary=os.open(a.conf if not a.external else sys.argv[0],os.O_RDONLY)
@@ -142,9 +166,18 @@ def main():
                 elif any(x["rtt_ms"]==infra.NA for x in details.values()):
                     status="WARNING"
             elif action in ("run","smoke"):
-                if any(e["event"]=="reserved" for e in reports.records(root)):
-                    raise FileExistsError()
-                emit(dict(event="reserved",suite=a.suite,kind=a.workload))
+                previous=sorted(reports.records(root),key=lambda e:e["stamp"])
+                a.prior=loadgen.history(a,node,previous)
+                a.binding=loadgen.binding(a,c)
+                if a.resume_prepare:
+                    if not any(e.get("binding")==a.binding and e["event"]=="reserved" for e in previous):
+                        raise loadgen.PrepError("preflight","journal",0,"cluster_changed")
+                else:
+                    emit(dict(event="reserved",suite=a.suite,kind=a.workload,plan=loadgen.plan(a,node),binding=a.binding))
+                emit(dict(event="phase",phase="preflight"))
+                if a.ready_files:
+                    loadgen.validate_ready(a,node,previous)
+
                 if c:
                     emit(dict(event="profile",data=infra.inspect(a,c)))
                 def interrupt(*_):
@@ -155,11 +188,18 @@ def main():
                 ok=loadgen.run(a,c,emit)
                 details=reports.aggregate(list(reports.records(root)))["summary"]
                 details.pop("assessment",None)
-                if details["unknown"]:
+                if a.prepare_only and ok:
+                    info=dict(run=a.run_id,binding=a.binding,plan=loadgen.plan(a,node),ticket=job)
+                    emit(dict(event="ready",ticket=job))
+                    with (out/"ready.json").open("x") as f:
+                        json.dump(info,f)
+                    details["ready_file"]=str(out/"ready.json")
+                if details["unknown"] or details["seed_unknown"]:
                     status="WARNING"
                 if not ok:
                     status="INTERRUPTED" if loadgen.INTERRUPTED else "PARTIAL"
             elif action=="verify":
+                emit(dict(event="phase",phase="verify"))
                 drained=infra.sample(c)
                 rows=loadgen.verify(a,c)
                 details=dict(rows=rows,authority=infra.authority(c,a.identity),snapshot=drained)
@@ -182,12 +222,20 @@ def main():
             details=dict(reason=type(exc).__name__)
             if isinstance(exc,ValueError) and str(exc) in ("seed","late","start","occupied","profile","filesystem","scratch","node","duplicate","service","run","size","sha256","tar","zstd"):
                 details["condition"]=str(exc)
+            if isinstance(exc,loadgen.PrepError):
+                details.update(exc.details)
+            if action in ("run","smoke"):
+                details.setdefault("phase","preflight")
+                details.setdefault("stage","configuration")
+                details.setdefault("operation",0)
+                details.update(reports.preparation(list(reports.records(root))))
             if isinstance(exc,FileExistsError):
                 details["condition"]="run_id_used"
             if isinstance(exc,loadgen.SqlError):
                 details["sqlstate"]=str(exc)
         if action not in ("collect","report","compare"):
             emit(dict(event="result",action=action,status=status,reason=details.get("reason"),
+                      diagnostic={k:details[k] for k in ("phase","stage","operation","condition","sqlstate") if k in details},
                       tool_sha256=infra.sha(sys.argv[0]) if Path(sys.argv[0]).is_file() else infra.NA))
     if action=="verify" and "rows" in details:
         details=dict(details,rows={k:len(v["effects"]) for k,v in details["rows"].items()},snapshot="см. events.jsonl")

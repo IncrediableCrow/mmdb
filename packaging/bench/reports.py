@@ -21,7 +21,7 @@ def records(root):
             for line in f:
                 if line.endswith(b"\n"):
                     item=json.loads(line)
-                    if item.get("event") not in {"attempt","seed","sample","reserved","profile","inspect","preflight","verify","storage","network","connect","window","finish","result"} or item.get("run")!=root.name:
+                    if item.get("event") not in {"drain","phase","intent","prepare_error","preparation","ready","seed_observed","attempt","seed","sample","reserved","profile","inspect","preflight","verify","storage","network","connect","window","finish","result"} or item.get("run")!=root.name:
                         raise ValueError("record")
                     yield item
 
@@ -134,10 +134,12 @@ def reconcile(events,kind):
     actual={}
     errors=[]
     for e in events:
+        if e["event"]=="seed_observed":
+            expected[e["offset"]]=1
         if e["event"] in ("attempt","seed"):
             k=e["offset"]
-            if e["outcome"]=="UNRESOLVED":
-                unknown.append(dict(node=e["node"],ordinal=e.get("ordinal"),stage=e["stage"],status="UNRESOLVED",observed_at=e.get("end"),sqlstate=e.get("code")))
+            if e["event"]=="attempt" and e["outcome"]=="UNRESOLVED":
+                unknown.append(dict(phase=e["event"],node=e["node"],ordinal=e.get("ordinal"),stage=e["stage"],status="UNRESOLVED",observed_at=e.get("end"),sqlstate=e.get("code")))
             if e["outcome"]!="ACK" or kind=="select":
                 continue
             if e["event"]=="seed" or kind.endswith("insert") or kind=="multi":
@@ -170,6 +172,22 @@ def reconcile(events,kind):
                 outcome_lookup=[e["data"]["authority"] for e in events if e["event"]=="verify"])
 
 
+def preparation(events):
+    phases=[e for e in events if e["event"]=="preparation"]
+    durations=collections.Counter()
+    for e in phases:
+        durations[e["source"]]+=e["duration_ms"]
+    return dict(preparation_attempts=sum(e["attempts"] for e in phases),
+                preparation_reads=sum(e["read_attempts"] for e in phases),
+                seed_attempts=sum(e["attempts"]-e["read_attempts"] for e in phases),
+                preparation_refusals=sum(e["refusals"]-(0 if e.get("version")==2 else e["seed_unknown"]) for e in phases),
+                preparation_duration_ms=max(durations.values(),default=NA),
+                seed_ack=sum(e["seed_ack"] for e in phases),
+                seed_unknown=sum(e["seed_unknown"] for e in phases),
+                seed_reused=sum(e["seed_reused"] for e in phases),
+                seed_resolved=sum(e["seed_resolved"] for e in phases))
+
+
 def aggregate(events):
     by=collections.defaultdict(list)
     for e in events:
@@ -177,7 +195,7 @@ def aggregate(events):
     windows=by["window"]
     if len({e["source"] for e in windows})!=len(windows) or len({e["kind"] for e in windows})>1 or (len(windows)>1 and any(e["source"]==0 for e in windows)):
         raise ValueError("duplicate")
-    kind=windows[0]["kind"] if windows else NA
+    kind=windows[0]["kind"] if windows else next((r["kind"] for r in by["reserved"]),NA)
     rows=by["attempt"]
     starts=[e["start"] for e in windows]
     start=min(starts,default=0)
@@ -242,9 +260,14 @@ def aggregate(events):
     perf["assessment"]="WARNING" if caution else "PASS"
     if checks["errors"] or (False in checks["matches_ack"].values() and checks["scope"]!="PARTIAL"):
         perf["assessment"]="FAIL"
+    perf.update(preparation(events))
+    perf["success_rate"]=len(ack)/len(rows) if rows else NA
     perf["minimum_ack_ms"]=min((e["total_ms"] for e in ack),default=NA)
     perf["minimum_commit_ms"]=min((e["commit_ms"] for e in ack),default=NA)
-    return dict(summary=perf,through_verification=closing,ack_by_node=dict(zip(voters,counts)),max_gap_s=gaps,sqlstate=reasons,
+    return dict(summary=perf,preparation=by["preparation"],through_verification=closing,
+                preparation_errors=by["prepare_error"]+[r for r in by["seed"] if r["outcome"]!="ACK"],
+                observed_seeds=by["seed_observed"],drain=by["drain"],
+                refusal_reasons=collections.Counter(r.get("refusal_reason","other") for r in rows if r["code"]=="57P03"),ack_by_node=dict(zip(voters,counts)),max_gap_s=gaps,sqlstate=reasons,
                 latency_ms={k:stats([r[k] for r in rows+by["connect"] if r.get(k,NA)!=NA]) for k in ("connect_ms","begin_ms","sql_ms","commit_ms","total_ms","lag_ms")},
                 resources=resources,reconciliation=checks,environment=sections,
                 outcomes=by["result"],
@@ -277,7 +300,7 @@ def report(root,a,out):
             for dst,v in targets.items():
                 values=[v[metric][q] if v[metric]!=NA else NA for metric,q in (("rtt_ms","p50"),("rtt_ms","p95"),("connect_ms","p50"),("tls_ms","p50"),("observe_ms","p50"))]
                 print("",src,dst,*values,"",sep="|",file=f)
-        for key,title in [("summary","Нагрузка и пропускная способность"),("ack_by_node","Подтверждения по узлам"),("max_gap_s","Максимальная пауза без ACK, с"),("sqlstate","Коды SQLSTATE"),("latency_ms","Клиентские задержки, мс"),("reconciliation","Сверка и UNKNOWN"),("resources","Серверные стадии и ресурсы"),("through_verification","Счётчики до сверки"),("environment","Окружение, диски и сеть"),("outcomes","Результаты команд"),("partial","Неполные измерения или отказы")]:
+        for key,title in [("summary","Нагрузка и пропускная способность"),("preparation","Подготовка по генераторам"),("preparation_errors","Отказы и UNKNOWN подготовки"),("observed_seeds","Подтверждённые строки после неопределённости"),("refusal_reasons","Причины 57P03 в измеряемом окне"),("ack_by_node","Подтверждения по узлам"),("max_gap_s","Максимальная пауза без ACK, с"),("sqlstate","Коды SQLSTATE"),("latency_ms","Клиентские задержки, мс"),("reconciliation","Сверка и UNKNOWN"),("resources","Серверные стадии и ресурсы"),("through_verification","Счётчики до сверки"),("environment","Окружение, диски и сеть"),("outcomes","Результаты команд"),("partial","Неполные измерения или отказы")]:
             print("\n##",title,"\n\n```json\n",json.dumps(result[key],ensure_ascii=False,indent=2),"\n```",file=f)
     return result["summary"]
 

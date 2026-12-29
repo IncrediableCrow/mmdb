@@ -166,5 +166,114 @@ class Bench(unittest.TestCase):
             reports.unpack(dest)
 
 
+class PrepareTests(unittest.TestCase):
+    def setUp(self):
+        self.events=[]
+        self.args=SimpleNamespace(run_id="test",prepare_budget=20,start_at=None,prior={},
+                                  workload="mixed",all_voters=False,ready_files=None)
+        self.client=SimpleNamespace(db=True,close=lambda:None)
+        self.p=loadgen.Preparation(self.args,self.events.append,[self.client],[1],lambda *_:self.client)
+        self.p.pause=lambda n:None
+        self.row=(20000000,1,self.p.token)
+
+    def simulate(self,reads,writes):
+        def tx(client,body,event):
+            result=writes.pop(0)
+            event.update(result)
+        with patch.object(loadgen,"getrows",side_effect=reads),patch.object(loadgen,"transaction",side_effect=tx):
+            self.p.run(1,False)
+
+    def test_select_and_safe_retry(self):
+        for stage in ("begin","sql","commit"):
+            self.setUp()
+            refused=dict(outcome="ERROR",code="57P03",stage=stage,pre_decide=stage=="commit")
+            self.simulate([loadgen.SqlError("57P03"),[],[],[self.row]],
+                          [refused,dict(outcome="ACK",code="00000")])
+            self.assertEqual(self.p.counts["refusals"],2)
+            self.assertEqual(self.p.counts["seed_ack"],1)
+            self.assertEqual(self.p.counts["read_attempts"],4)
+
+    def test_no_blind_retry(self):
+        for code in ("57P03","40003","TRANSPORT","08006"):
+            self.setUp()
+            with self.assertRaises(loadgen.PrepError) as err:
+                self.simulate([[]]*9,[dict(outcome="ERROR",stage="commit",code=code)])
+            self.assertEqual(err.exception.details["condition"],"unresolved_seed")
+            self.assertEqual(self.p.counts["seed_unknown"],1)
+            self.assertEqual(sum(r["event"]=="intent" for r in self.events),1)
+
+    def test_confirm_effect(self):
+        self.simulate([[],[],[self.row],[self.row]],
+                      [dict(outcome="UNRESOLVED",stage="commit",code="40003")])
+        self.assertEqual(self.p.counts["seed_ack"],0)
+        self.assertEqual(self.p.counts["seed_resolved"],1)
+
+    def test_resume_ack(self):
+        self.args.prior[20000000]=dict(event="seed",outcome="ACK")
+        self.simulate([[self.row],[self.row]],[])
+        self.assertEqual(self.p.counts["seed_reused"],1)
+
+    def test_interrupted_intent(self):
+        self.args.prior[20000000]=dict(event="intent")
+        with self.assertRaises(loadgen.PrepError):
+            self.simulate([[]]*9,[])
+        self.assertFalse(any(e["event"]=="seed" for e in self.events))
+
+    def test_foreign_or_modified(self):
+        for row in (self.row,(20000000,1,"other"),(20000000,2,self.p.token),(20000001,1,self.p.token)):
+            with self.assertRaises(loadgen.PrepError):
+                self.simulate([[row]],[])
+
+    def test_conflict_on_retry(self):
+        with self.assertRaises(loadgen.PrepError) as err:
+            self.simulate([[],[self.row]],[dict(outcome="ERROR",code="57P03",stage="sql")])
+        self.assertEqual(err.exception.details["condition"],"unexpected_effect")
+
+    def test_budget(self):
+        self.p.end=0
+        with self.assertRaises(loadgen.PrepError) as err:
+            self.simulate([],[])
+        self.assertEqual(err.exception.details["condition"],"budget_exhausted")
+
+    def test_measured_unchanged(self):
+        e=dict(event="attempt",node=1,ordinal=0,outcome="ERROR",stage="sql",code="57P03",late=False,
+               offset=1,total_ms=2,sql_ms=1,end=2)
+        seed=dict(e,event="seed",outcome="ACK",code="00000",total_ms=999)
+        r=reports.aggregate([e,seed,dict(event="window",source=1,kind="mixed",clients=1,start=1,
+                                           attempts=1,seconds=60,target=None)])
+        self.assertEqual(r["summary"]["attempts"],1)
+        self.assertEqual(r["summary"]["ack"],0)
+        self.assertEqual(r["latency_ms"]["total_ms"]["maximum"],2)
+
+
+    def test_exact_ready_set(self):
+        self.args.all_voters=True
+        self.args.prior[20000000]=dict(event="seed",outcome="ACK")
+        rows=[(i*20000000,1,self.p.token) for i in (1,2,3)]
+        self.simulate([[self.row],rows[:2],rows],[])
+        self.assertEqual(self.p.counts["read_attempts"],3)
+
+    def test_no_resume_after_window_or_legacy(self):
+        a=SimpleNamespace(resume_prepare=True,clients=1,workload="mixed",attempts=8,
+                          duration=None,rate=None,commits=None,seed_rows=None,external=None,
+                          only=None,suite="baseline")
+        r=dict(event="reserved",plan=loadgen.plan(a,1))
+        for events in ([r,dict(event="window")],[dict(event="reserved")],[r,dict(event="attempt")]):
+            with self.assertRaises(loadgen.PrepError):
+                loadgen.history(a,1,events)
+        self.assertEqual(loadgen.history(a,1,[r]),{})
+
+    def test_durable_seed_journal(self):
+        a=SimpleNamespace(resume_prepare=True,clients=1,workload="mixed",attempts=8,
+                          duration=None,rate=None,commits=None,seed_rows=None,external=None,
+                          only=None,suite="baseline")
+        events=[dict(event="reserved",plan=loadgen.plan(a,1)),
+                dict(event="intent",offset=20000000),
+                dict(event="seed",offset=20000000,outcome="ERROR",safe_retry=True),
+                dict(event="intent",offset=20000000)]
+        self.assertEqual(loadgen.history(a,1,events)[20000000]["event"],"intent")
+        with self.assertRaises(loadgen.PrepError):
+            loadgen.history(a,2,events)
+
 if __name__=="__main__":
     unittest.main()
