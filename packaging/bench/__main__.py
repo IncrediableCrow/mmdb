@@ -19,7 +19,7 @@ import reports
 
 def parse():
     p=argparse.ArgumentParser(prog="mmdb-bench",description=__doc__,epilog="Руководство по установке и примеры доступны через mmdb-bench guide")
-    p.add_argument("action",choices="guide profile inspect preflight network storage smoke run verify collect report compare".split())
+    p.add_argument("action",choices="guide profile inspect preflight network storage smoke run verify collect report compare trace".split())
     p.add_argument("--run-id",help="общий идентификатор одной серии")
     p.add_argument("--out",type=Path,default=Path("bench-results"),help="закрытый каталог результатов")
     p.add_argument("--conf",type=Path,default=Path("/etc/mmdb/mmdb.conf"),help="конфигурация текущего voter")
@@ -50,7 +50,10 @@ def parse():
     p.add_argument("--identity",nargs=3,metavar=("ID","GRANT","ALLOCATION"),help="точный outcome при verify")
     p.add_argument("--inputs",nargs="+",type=Path,help="архивы для общего отчёта")
     p.add_argument("--json",action="store_true",help="ответ в формате JSON")
+    p.add_argument("--link-backend",action="store_true",help="записать PID соединения для локальной сверки трассы")
     a=p.parse_args()
+    if a.action=="trace" and (not a.node or len(a.inputs or [])!=1 or not a.run_id):
+        p.error("нужны --run-id, --node и один локальный JSONL через --inputs")
     if a.action in ("guide","profile"):
         return a
     if a.action=="compare" and not a.inputs:
@@ -116,6 +119,16 @@ def main():
     job=uuid.uuid4().hex
     out=root/job
     out.mkdir()
+    if a.action=="trace":
+        import pathtrace
+        try:
+            result=pathtrace.capture(a.inputs[0],out,a.node)
+        except (OSError,ValueError):
+            print(json.dumps({"status":"BLOCKED","reason":"ошибка чтения или записи трассы"},ensure_ascii=False))
+            return 3
+        status="BLOCKED" if not result["written"] else "WARNING" if any(result[k] for k in ("invalid","dropped","truncated")) else "PASS"
+        print(json.dumps(dict(status=status,directory=str(out),result=result),ensure_ascii=False))
+        return 3 if status=="BLOCKED" else 0
     status="PASS"
     details={}
     node=0

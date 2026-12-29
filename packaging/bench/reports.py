@@ -197,6 +197,12 @@ def aggregate(events):
         raise ValueError("duplicate")
     kind=windows[0]["kind"] if windows else next((r["kind"] for r in by["reserved"]),NA)
     rows=by["attempt"]
+    seen=set()
+    for row in rows:
+        key=row.get("source",row["node"]),row["ordinal"]
+        if key in seen:
+            raise ValueError("duplicate attempt")
+        seen.add(key)
     starts=[e["start"] for e in windows]
     start=min(starts,default=0)
     end=max([e["end"] for e in rows]+[start])
@@ -214,6 +220,14 @@ def aggregate(events):
               jain=sum(counts)**2/(len(counts)*sum(n*n for n in counts)) if sum(counts) else NA,
               unknown=sum(e["outcome"]=="UNRESOLVED" for e in rows),
               agreed_commits_per_s=NA,proposals_per_commit=NA)
+    missing=0
+    if windows and all(w.get("attempts") for w in windows):
+        expected={w["source"]:w["attempts"] for w in windows}
+        for source,ordinal in seen:
+            if source not in expected or not 0<=ordinal<expected[source]:
+                raise ValueError("attempt outside window")
+        missing=sum(expected.values())-len(rows)
+    perf["missing_results"]=missing if windows and all(w.get("attempts") for w in windows) else NA
     snapshots=collections.defaultdict(list)
     sections=collections.defaultdict(dict)
     for e in events:
@@ -233,7 +247,7 @@ def aggregate(events):
     starts_ok=all(snapshots[k][0]["time"]<=start for k in snapshots)
     perf["applied_commits"]=NA
     checks=reconcile(events,kind)
-    complete=bool(windows) and len(by["finish"])==len(windows) and not any(
+    complete=bool(windows) and not missing and len(by["finish"])==len(windows) and not any(
         e["status"] in ("BLOCKED","FAIL","PARTIAL","INTERRUPTED") and e["action"] in ("smoke","run")
         for e in by["result"])
     # Запоздалая сверка после чужой серии не позволяет приписать её решения текущей.
@@ -249,11 +263,11 @@ def aggregate(events):
     perf["start_skew_s"]=max(starts)-min(starts) if starts else NA
     perf["ack_in_window"]=sum(not e["late"] for e in ack)
     finished={e["source"]:e["time"] for e in by["finish"]}
-    if complete and all(not w["attempts"] and not w["target"] and
+    if complete and len({(w["start"],w["seconds"]) for w in windows})==1 and all(not w["attempts"] and not w["target"] and
                         finished.get(w["source"],0)>=w["start"]+w["seconds"] for w in windows):
         perf["fixed_ack_per_s"]=perf["ack_in_window"]/max(w["seconds"] for w in windows)
     reasons=collections.Counter(e["code"] for e in rows)
-    incomplete=not windows or len(by["finish"])!=len(windows) or any(e["status"] in ("BLOCKED","FAIL","PARTIAL","INTERRUPTED") for e in by["result"])
+    incomplete=bool(missing) or not windows or len(by["finish"])!=len(windows) or any(e["status"] in ("BLOCKED","FAIL","PARTIAL","INTERRUPTED") for e in by["result"])
     unavailable=any(v==NA for v in checks["outcome_lookup"]) or any(
         NA in item.values() for item in checks["drain"].values())
     caution=incomplete or checks["scope"]=="PARTIAL" or checks["unknown"] or checks["pending"] or unavailable

@@ -35,7 +35,7 @@ def library():
     P,I,S=ct.c_void_p,ct.c_int,ct.c_char_p
     for name,t,args in [
         ("connectStart",P,[S]),("connectPoll",I,[P]),("setnonblocking",I,[P,I]),("socket",I,[P]),
-        ("finish",None,[P]),("status",I,[P]),("sendQuery",I,[P,S]),("flush",I,[P]),("consumeInput",I,[P]),
+        ("backendPID",I,[P]),("finish",None,[P]),("status",I,[P]),("sendQuery",I,[P,S]),("flush",I,[P]),("consumeInput",I,[P]),
         ("isBusy",I,[P]),("getResult",P,[P]),("cmdStatus",S,[P]),("resultErrorField",S,[P,I]),
         ("clear",None,[P]),("ntuples",I,[P]),("getvalue",S,[P,I,I]),("nfields",I,[P])]:
         f=getattr(pq,"PQ"+name)
@@ -519,6 +519,8 @@ def run(a,c,emit):
                         body.append(f"UPDATE public.accounts SET amount=amount+1 WHERE {where}")
                 ev=dict(event="attempt",node=node,offset=offset,ordinal=j,start=time.time(),
                         lag_ms=max(0,(time.monotonic()-due)*1000) if a.rate else NA)
+                if getattr(a,"link_backend",False):
+                    ev["backend_pid"]=client.p.backendPID(client.db)
                 transaction(client,body,ev)
                 ev["late"]=time.monotonic()>zero+limit
                 emit(ev)

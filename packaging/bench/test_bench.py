@@ -15,6 +15,51 @@ import reports
 
 
 class Bench(unittest.TestCase):
+    def test_trace_fields(self):
+        log=self.root/"runtime"
+        log.write_text(json.dumps(dict(msg="backend_boundary",member=1,event=dict(
+            Stage="completion_ipc",Event="ack",PID=50,Allocation=5,XID=77,
+            StageUS=33,Lost=1,SQL="SECRET",Position="SECRET")))+"\n"+
+            '{"msg":"SECRET"}\n'+ '{"msg":"completion_applied","voter":2,"operation":"receipt"}\n')
+        p=self.cli("trace","--inputs",str(log),"--node","1","--run-id","test")
+        self.assertEqual(p.returncode,0,p.stderr)
+        self.assertEqual(json.loads(p.stdout)["result"]["written"],1)
+        raw=next(self.dst.rglob("path.jsonl")).read_text()
+        self.assertNotIn("SECRET",raw)
+        self.assertEqual(json.loads(raw)["StageUS"],33)
+
+    def test_partial_or_duplicate_generator(self):
+        w=dict(event="window",source=1,kind="insert",clients=1,start=1,
+               attempts=3,seconds=60,target=None)
+        a=dict(event="attempt",source=1,node=1,ordinal=0,outcome="ACK",stage="commit",
+               offset=1,code="00000",late=False,end=2,total_ms=2,sql_ms=1,commit_ms=1)
+        self.assertEqual(reports.aggregate([w,a])["summary"]["missing_results"],2)
+        self.assertRaises(ValueError,reports.aggregate,[w,a,a])
+        self.assertRaises(ValueError,reports.aggregate,[w,dict(a,ordinal=3)])
+        windows=[dict(w,source=i,attempts=None,start=i) for i in [1,2]]
+        finishes=[dict(event="finish",source=i,time=100) for i in [1,2]]
+        self.assertNotIn("fixed_ack_per_s",reports.aggregate(windows+finishes+[a])["summary"])
+
+    def test_closure_both_domains(self):
+        import pathtrace
+        d=dict(msg="p12_command",stage="applied",phase="close",voter=1,owner=1,index=9,allocation=6,rejection="")
+        for domain in (1,2):
+            self.assertEqual(pathtrace.project(dict(d,execution=domain),1)["execution"],domain)
+        for domain in (0,True,3):
+            self.assertIsNone(pathtrace.project(dict(d,execution=domain),1))
+        self.assertIsNone(pathtrace.project(dict(d,execution=1,rejection="stale_execution"),1))
+
+    def test_trace_caps(self):
+        import pathtrace
+        log=self.root/"runtime"
+        log.write_text("x"*17000+'\n'+('{"msg":"completion_applied","operation":"receipt","sequence":5}\n'*4))
+        with patch.object(pathtrace,"MAX_ROWS",2):
+            r=pathtrace.capture(log,self.root,1)
+        self.assertEqual((r["written"],r["invalid"],r["dropped"]),(2,1,2))
+        link=self.root/"link"
+        link.symlink_to(log)
+        self.assertRaises(ValueError,pathtrace.capture,link,self.root,1)
+
     def setUp(self):
         tmp=tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
