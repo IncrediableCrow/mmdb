@@ -1097,6 +1097,50 @@
           "legendFormat": "{{instance}}"
         }
       ]
+    },
+    {
+      "id": 39,
+      "type": "timeseries",
+      "title": "Обслуживание, среднее за 5 минут, с",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 195,
+        "w": 24,
+        "h": 7
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by(instance,stage) (rate(mmdb_transaction_stage_duration_seconds_sum{stage=~\"retention_soft_gate|retention_drain|checkpoint_capture|checkpoint_copy|checkpoint_validation|checkpoint_adopt|retirement|archive_build|archive_holder_ack|archive_activation|recovery_publish|retention_first_permission|retention_first_ack\"}[5m])) / sum by(instance,stage) (rate(mmdb_transaction_stage_duration_seconds_count{stage=~\"retention_soft_gate|retention_drain|checkpoint_capture|checkpoint_copy|checkpoint_validation|checkpoint_adopt|retirement|archive_build|archive_holder_ack|archive_activation|recovery_publish|retention_first_permission|retention_first_ack\"}[5m]))",
+          "legendFormat": "{{instance}} {{stage}}"
+        }
+      ]
+    },
+    {
+      "id": 40,
+      "type": "timeseries",
+      "title": "Причины повторного закрытия и восстановления",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 202,
+        "w": 24,
+        "h": 7
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by(instance,reason) (increase(mmdb_maintenance_events_total[5m]))",
+          "legendFormat": "{{instance}} {{reason}}"
+        }
+      ]
     }
   ]
 }

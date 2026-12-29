@@ -233,9 +233,33 @@ func (r *cluster) advance(ctx context.Context, m *memberRuntime) {
 		return
 	}
 	m.freshness.Store(nil)
+	wasReady := m.last.Phase == recovery.Ready
+	if wasReady {
+		reason := "ready_evidence"
+		switch {
+		case agreed.Origin != m.probe.Origin:
+			reason = "ready_origin"
+		case !agreed.Ready:
+			reason = "ready_withdrawn"
+		case m.last.LocalWatermark < s.RequiredWatermark:
+			reason = "ready_lag"
+		case m.last.LocalWatermark > s.RequiredWatermark:
+			reason = "ready_ahead"
+		}
+		r.metrics.Add(observability.MaintenanceEvents, reason, 1)
+		if os.Getenv("MMDB_ADMISSION_TRACE") == "1" {
+			r.log.Info("recovery_entry", "member", m.spec.ID, "reason", reason, "runtime", leader.OperationalRuntime(m.probe.Origin), "epoch", m.probe.Origin.Epoch, "generation", m.probe.Origin.Generation, "local", m.last.LocalWatermark, "release", s.RequiredWatermark, "frontier", s.Sequence, "gate", m.retentionAdmissionHeld.Load())
+		}
+	}
 	recoveryStarted := time.Now()
 	status, err := m.controller.RecoverBaseline(ctx, r.ctx)
 	r.metrics.Observe("recovery", time.Since(recoveryStarted))
+	if wasReady && (status.Phase == recovery.CatchingUp || status.Replayed > 0) {
+		r.metrics.Add(observability.MaintenanceEvents, "catching_up", 1)
+	}
+	if err != nil && status.Replayed > 0 {
+		r.metrics.Add(observability.MaintenanceEvents, "replay_error", 1)
+	}
 	if status.Replayed > 0 {
 		r.metrics.Add(observability.RecoveryPositions, "", uint64(status.Replayed))
 	}

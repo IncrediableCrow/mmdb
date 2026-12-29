@@ -14,7 +14,10 @@ COMPATIBILITY = ("postgres_version", "hook_abi", "patch_set", "architecture",
                  "server_sha256", "extension_sha256")
 
 WAKE_PAIR = ("0.1.0-0.20.p13.el10", "0.1.0-0.21.p13.el10")
+CHECKPOINT_VERSION = "0.1.0-0.22.p13.el10"
+CHECKPOINT_PAIRS = {(version, CHECKPOINT_VERSION) for version in WAKE_PAIR}
 CONTROLLERS = {
+    CHECKPOINT_VERSION: "6490dda24591dc57e05fb05b489013eccb4fa3b67f6809ef140133006400ce33",
     WAKE_PAIR[0]: "b2ab4a4105026918315297d134c69fb411a5feb0acb011247cacbfb06303f472",
     WAKE_PAIR[1]: "fbff25601767c503f1c57cc1c975aa7e01c1ab8a14d4918e7896c69d524d08e5",
     "0.1.0-0.7.p13.el10": "cd8832f27c8e80a4943f57ec09285bf80c21717142528cb3003cf094f25f79df",
@@ -23,6 +26,7 @@ CONTROLLERS = {
     "0.1.0-0.10.p13.el10": "7af98e068e7961882eb619bff5964effb6f0232183360c20603e720ab6369bbb",
 }
 UPGRADE_PAIRS = {
+    *CHECKPOINT_PAIRS,
     WAKE_PAIR,
     ("0.1.0-0.7.p13.el10", "0.1.0-0.8.p13.el10"),
     ("0.1.0-0.8.p13.el10", "0.1.0-0.9.p13.el10"),
@@ -84,7 +88,7 @@ def compare(old, target):
     require((old.name, target.name) in UPGRADE_PAIRS or (target.name, old.name) in UPGRADE_PAIRS,
             "UNQUALIFIED_RUNTIME_PAIR")
     extension = ("9d0e746e869593e97fec94fb53eadfd25de67551c1e961cb8d15216936aee0c6"
-                 if (old.name, target.name) in (WAKE_PAIR, WAKE_PAIR[::-1])
+                 if {old.name, target.name} <= {*WAKE_PAIR, CHECKPOINT_VERSION}
                  else "b51142c83917f14ca54ccd77b1433e4b59fc0eafa142ce3c4f39cfe8286d3a47")
     require(prior["controller_sha256"] == CONTROLLERS[old.name]
             and next_["controller_sha256"] == CONTROLLERS[target.name]

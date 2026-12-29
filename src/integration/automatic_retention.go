@@ -8,6 +8,7 @@ import (
 
 	"mmdb/src/foundation"
 	"mmdb/src/gcs"
+	"mmdb/src/observability"
 	"mmdb/src/postgres/recovery"
 )
 
@@ -51,14 +52,29 @@ func (r *cluster) automaticRetention(m *memberRuntime) {
 	tick := time.NewTicker(400 * time.Millisecond)
 	defer tick.Stop()
 	var previous uint64
+	var opened, drain time.Time
+	var priorArchive uint64
+	var hadWindow bool
+	var recheck bool
 	var stableSince time.Time
 	var window retentionWindow
 	var prepared gcs.ArchiveDeltaManifest
 	for {
-		select {
-		case <-r.ctx.Done():
+		// Однократная локальная переоценка после подтверждённого cutover.
+		// Любая следующая итерация вновь требует штатного тика.
+		immediate := recheck
+		recheck = false
+		if !immediate {
+			select {
+			case <-r.ctx.Done():
+				return
+			case <-tick.C:
+			}
+		}
+		if r.ctx.Err() != nil {
 			return
-		case <-tick.C:
+		}
+		{
 			node := r.leader()
 			if node == nil {
 				continue
@@ -101,8 +117,38 @@ func (r *cluster) automaticRetention(m *memberRuntime) {
 				m.retentionPreparationEnd.Store(&end)
 			}
 			if old := m.retentionAdmissionHeld.Swap(gate); old != gate {
+				if old == retentionPreparation {
+					r.metrics.Observe("retention_soft_gate", now.Sub(opened))
+				}
+				if gate == 0 {
+					m.retentionPermission.Store(&now)
+					m.retentionAck.Store(&now)
+					drain = time.Time{}
+				} else {
+					m.retentionPermission.Store(nil)
+					m.retentionAck.Store(nil)
+					opened = now
+					drain = now
+					reason := "soft_start"
+					if gate == retentionHardHold {
+						reason = "hard_start"
+					} else if hadWindow && priorArchive == state.ActiveArchiveIndex {
+						if pending {
+							reason = "delta_reclose"
+						} else {
+							reason = "pressure_reclose"
+						}
+					}
+					priorArchive = state.ActiveArchiveIndex
+					hadWindow = true
+					r.metrics.Add(observability.MaintenanceEvents, reason, 1)
+				}
 				r.log.Info("automatic_retention_admission", "member", m.spec.ID, "held", held || soft,
 					"hard", held, "slots", state.ActiveRegistrations, "floor", state.Released)
+			}
+			if !drain.IsZero() && !state.ActiveTransaction {
+				r.metrics.Observe("retention_drain", now.Sub(drain))
+				drain = time.Time{}
 			}
 			if previous != state.Released || state.ActiveTransaction {
 				previous, stableSince = state.Released, time.Now()
@@ -110,7 +156,10 @@ func (r *cluster) automaticRetention(m *memberRuntime) {
 			quiet := time.Since(stableSince) >= 800*time.Millisecond
 			if deltaPending && prepared.Digest == "" {
 				ctx, cancel := context.WithTimeout(r.ctx, r.c.timeout())
+				phaseStart := time.Now()
 				candidate, err := r.prepareArchiveDeltaACK(ctx, m, node)
+				r.metrics.Observe("archive_build", time.Since(phaseStart))
+
 				cancel()
 				if err != nil {
 					r.log.Debug("automatic_archive_prepare_pending", "member", m.spec.ID, "error", err)
@@ -126,7 +175,12 @@ func (r *cluster) automaticRetention(m *memberRuntime) {
 				// Потоковая локальная работа может занимать время, зависящее
 				// от user data. Каждый GCS agreement имеет штатный timeout.
 				started := time.Now()
-				r.advanceRetention(r.ctx, m, node, state, quiet, &prepared)
+				advanced := false
+				r.advanceRetention(r.ctx, m, node, state, quiet, &prepared, &advanced)
+				if !immediate && m.retentionRecheck && advanced {
+					recheck = true
+					r.metrics.Add(observability.MaintenanceEvents, "post_cut_check", 1)
+				}
 				r.metrics.Observe("retention", time.Since(started))
 			}
 			m.mu.Unlock()
@@ -134,7 +188,7 @@ func (r *cluster) automaticRetention(m *memberRuntime) {
 	}
 }
 
-func (r *cluster) advanceRetention(ctx context.Context, m *memberRuntime, node *gcs.Service, state gcs.RetentionAssessment, quiet bool, prepared *gcs.ArchiveDeltaManifest) {
+func (r *cluster) advanceRetention(ctx context.Context, m *memberRuntime, node *gcs.Service, state gcs.RetentionAssessment, quiet bool, prepared *gcs.ArchiveDeltaManifest, advanced *bool) {
 	if state.ActiveTransaction || state.MembershipOrMaintenance {
 		return
 	}
@@ -148,15 +202,22 @@ func (r *cluster) advanceRetention(ctx context.Context, m *memberRuntime, node *
 		agreement := state.DeltaAgreement
 		if agreement.AgreedIndex != 0 && agreement.Manifest.Segment.RetirementIndex == state.Retirement.Index {
 			if localLeader {
+				phaseStart := time.Now()
 				got, err := r.retireActiveArchive(bounded, m)
+				r.metrics.Observe("archive_activation", time.Since(phaseStart))
+
 				if err == nil && got.ActiveArchiveIndex > state.ActiveArchiveIndex {
+					*advanced = true
 					r.log.Info("automatic_retirement_complete", "index", got.ActiveArchiveIndex,
 						"through", got.ArchiveThrough, "registrations_before", state.ActiveRegistrations,
 						"registrations_after", got.ActiveRegistrations, "mws_covered_bytes", state.Retirement.MWSBytes)
 				}
 			}
 		} else if prepared.Digest != "" {
-			if _, err := r.publishArchiveDeltaACK(bounded, node, m.probe.Origin, *prepared); err != nil {
+			phaseStart := time.Now()
+			_, err := r.publishArchiveDeltaACK(bounded, node, m.probe.Origin, *prepared)
+			r.metrics.Observe("archive_holder_ack", time.Since(phaseStart))
+			if err != nil {
 				switch foundation.Classify(err) {
 				case "archive_delta_coverage", "archive_delta_predecessor":
 					*prepared = gcs.ArchiveDeltaManifest{}
@@ -183,7 +244,10 @@ func (r *cluster) advanceRetention(ctx context.Context, m *memberRuntime, node *
 	if quiet && (refresh || pressure && state.Released > state.MaterialFloor) {
 		if candidate == nil {
 			if localLeader {
+				phaseStart := time.Now()
 				capture, err := captureRetention(ctx, m, "")
+				r.metrics.Observe("checkpoint_capture", time.Since(phaseStart))
+
 				if err == nil {
 					r.log.Info("automatic_checkpoint_capture", "member", m.spec.ID,
 						"checkpoint", capture.Manifest.ID, "position", capture.Manifest.Position, "bytes", capture.Manifest.Size)
@@ -194,7 +258,10 @@ func (r *cluster) advanceRetention(ctx context.Context, m *memberRuntime, node *
 		c := *candidate
 		if !slices.Contains(c.EligibleCopies, m.spec.ID) {
 			controller := m.controller
+			phaseStart := time.Now()
 			_, err := captureRetention(ctx, m, c.Manifest.ID)
+			r.metrics.Observe("checkpoint_copy", time.Since(phaseStart))
+
 			if err == nil && c.CertifiedIndex != 0 && m.controller == controller {
 				m.mu.Unlock()
 				_, err = controller.ConfirmCheckpointCopy(ctx, c.Manifest.ID)
@@ -209,7 +276,10 @@ func (r *cluster) advanceRetention(ctx context.Context, m *memberRuntime, node *
 			return
 		}
 		if !slices.Contains(c.BaselineOwners, m.spec.ID) {
-			if err := r.adoptAutomaticBaseline(ctx, m, node, c.Manifest.ID); err != nil {
+			phaseStart := time.Now()
+			err := r.adoptAutomaticBaseline(ctx, m, node, c.Manifest.ID)
+			r.metrics.Observe("checkpoint_adopt", time.Since(phaseStart))
+			if err != nil {
 				r.log.Debug("automatic_baseline_pending", "member", m.spec.ID, "error", err)
 			}
 			return
@@ -219,7 +289,7 @@ func (r *cluster) advanceRetention(ctx context.Context, m *memberRuntime, node *
 			if refresh {
 				op = gcs.RefreshRetention
 			}
-			r.proposeAutomaticRetirement(bounded, m, node, op, c.Manifest)
+			*advanced = r.proposeAutomaticRetirement(bounded, m, node, op, c.Manifest)
 		}
 		return
 	}
@@ -260,7 +330,9 @@ func (r *cluster) adoptAutomaticBaseline(ctx context.Context, m *memberRuntime, 
 }
 
 func (r *cluster) proposeAutomaticRetirement(ctx context.Context, m *memberRuntime, node *gcs.Service,
-	op gcs.TransactionOperation, checkpoint gcs.CheckpointManifest) {
+	op gcs.TransactionOperation, checkpoint gcs.CheckpointManifest) bool {
+	started := time.Now()
+	defer func() { r.metrics.Observe("retirement", time.Since(started)) }()
 	id := fmt.Sprintf("auto-%s-%s", op, checkpoint.ID)
 	_, err := node.Transact(ctx, gcs.CommandID(id), gcs.TransactionRequest{
 		Operation: op, Origin: m.probe.Origin,
@@ -269,4 +341,5 @@ func (r *cluster) proposeAutomaticRetirement(ctx context.Context, m *memberRunti
 	if err == nil {
 		r.log.Info("automatic_retirement_agreed", "operation", op, "checkpoint", checkpoint.ID, "position", checkpoint.Position)
 	}
+	return err == nil
 }

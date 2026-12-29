@@ -469,6 +469,9 @@ func (p *Probe) serveExecution(ctx context.Context, conn *net.UnixConn, reader *
 	}
 	markAdmission(admit, "sent", 0, 0, nil)
 	p.Metrics.Add(observability.DomainTransitions, "permission_sent", 1)
+	if p.PostRetention != nil {
+		p.PostRetention(false)
+	}
 	if p.Logger != nil {
 		p.Logger.Info("execution_permission_issued", "member", token.Owner.Member, "domain", token.Domain,
 			"allocation", token.Allocation, "runtime", token.Runtime, "floor", floor, "pidfd_available", backend.pidfd >= 0)
@@ -535,6 +538,9 @@ func (p *Probe) serveExecution(ctx context.Context, conn *net.UnixConn, reader *
 				if err == nil {
 					p.Metrics.Add(observability.Completion, "written", 1)
 					p.Metrics.CompletionACK(int(token.Domain)-1, token.Allocation)
+					if p.PostRetention != nil {
+						p.PostRetention(true)
+					}
 				} else {
 					p.Metrics.Add(observability.Completion, "write_failed", 1)
 					p.Metrics.Add(observability.Unknown, "ipc_response", 1)

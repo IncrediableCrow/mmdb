@@ -19,6 +19,7 @@ from pathlib import Path
 NA = "NOT_OBSERVED"
 ACTIVE = Path("/etc/mmdb/active")
 PACKAGES = {
+    "0.1.0-0.22.p13.el10": "2eca0879d55ef11c6a92917753d52e0013020274edb2c32eaedea11cf0b6d340",
     "0.1.0-0.21.p13.el10": "ab89f970165da152fa0f4d9111e0a7f87dde7b2b8f756d652b9a1cefba19044c",
     "0.1.0-0.20.p13.el10": "4d170faf47fe5f51180f5454e5b6783889b1bb19fbf9c7ba189bf19a6676d632",
 }
@@ -170,7 +171,9 @@ def inspect(a,c):
         observed=bool(read("/proc/"+pid+"/environ"))
         for row in read("/proc/"+pid+"/environ").split("\0"):
             k,_,v=row.partition("=")
-            if k=="MMDB_COMPLETION_WAKE":
+            if k=="MMDB_CHECKPOINT_VALIDATION":
+                env[k]=v if v in ("row","batch") else "INVALID"
+            elif k in ("MMDB_COMPLETION_WAKE","MMDB_RETENTION_RECHECK"):
                 env[k]=v if v in ("event","off") else "INVALID"
             elif k in profile("B") or k in ("MMDB_P123_PENDING","MMDB_P12_WITNESS_WAIT","MMDB_P12_RELEASE_COORDINATION"):
                 env[k]=v if re.fullmatch("legacy|fair|event|point|relation|index|closure|both|notify|second|[0-9]{1,5}",v) else "INVALID"
@@ -188,7 +191,10 @@ def inspect(a,c):
     active_version=ACTIVE.resolve().name
     expected=PACKAGES.get(active_version)
     check("completion_wake",env.get("MMDB_COMPLETION_WAKE","off") in
-          (("off","event") if active_version=="0.1.0-0.21.p13.el10" else ("off",)))
+          (("off","event") if active_version in ("0.1.0-0.21.p13.el10","0.1.0-0.22.p13.el10") else ("off",)))
+    scalable=active_version=="0.1.0-0.22.p13.el10"
+    check("checkpoint_validation",env.get("MMDB_CHECKPOINT_VALIDATION","row") in (("row","batch") if scalable else ("row",)))
+    check("retention_recheck",env.get("MMDB_RETENTION_RECHECK","off") in (("off","event") if scalable else ("off",)))
     check("runtime",bool(expected) and provenance.get("hook_abi")==5 and provenance.get("postgres_version")=="18.4")
     check("deps",all(shutil.which(x) for x in ("zstd","openssl","ip","findmnt","getent")))
     if a.no_ssh:

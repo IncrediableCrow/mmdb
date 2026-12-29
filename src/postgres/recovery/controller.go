@@ -16,6 +16,7 @@ import (
 
 	"mmdb/src/foundation"
 	"mmdb/src/gcs"
+	"mmdb/src/observability"
 	"mmdb/src/postgres/adapter"
 	"mmdb/src/postgres/remoteapply"
 )
@@ -351,6 +352,10 @@ func command(ctx context.Context, node *gcs.Service, request gcs.TransactionRequ
 func publish(ctx context.Context, node *gcs.Service, view gcs.RecoveryView, ready bool) error {
 	if view.Target.Ready == ready && view.Target.Watermark == view.Released && view.Target.EvidenceVersion > 0 {
 		return nil
+	}
+	if ready {
+		start := time.Now()
+		defer func() { observability.FromContext(ctx).Observe("recovery_publish", time.Since(start)) }()
 	}
 	return command(ctx, node, gcs.TransactionRequest{Operation: gcs.PublishReadiness, Origin: view.Target.Origin,
 		Watermark: view.Released, EvidenceVersion: view.Target.EvidenceVersion + 1, Ready: ready})

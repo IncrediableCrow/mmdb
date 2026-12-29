@@ -3,6 +3,9 @@ package remoteapply
 import (
 	"context"
 	"database/sql"
+	"mmdb/src/observability"
+	"os"
+	"time"
 
 	"mmdb/protocol"
 	"mmdb/src/gcs"
@@ -102,6 +105,8 @@ func insertBaselineRow(ctx context.Context, tx *sql.Tx, tables [3]string, row Ch
 // Проверяем логическое состояние посредством disk-backed таблиц PostgreSQL.
 // Размер Go heap не зависит от числа строк в baseline.
 func (w *Worker) checkBaselineRows(ctx context.Context, tx *sql.Tx, view gcs.RecoveryView, state CheckpointState, end uint64) error {
+	started := time.Now()
+	defer func() { observability.FromContext(ctx).Observe("checkpoint_validation", time.Since(started)) }()
 	tables := [3]string{"", "pg_temp.mmdb_baseline_accounts", "pg_temp.mmdb_baseline_aux"}
 	for i := 1; i < len(tables); i++ {
 		if _, err := tx.ExecContext(ctx, "CREATE TEMP TABLE "+tables[i]+" (LIKE "+relations[i]+" INCLUDING INDEXES) ON COMMIT DROP"); err != nil {
@@ -109,6 +114,10 @@ func (w *Worker) checkBaselineRows(ctx context.Context, tx *sql.Tx, view gcs.Rec
 		}
 	}
 	add := func(row CheckpointRow) error { return insertBaselineRow(ctx, tx, tables, row) }
+	batch := baselineBatch{ctx: ctx, tx: tx, tables: tables}
+	if os.Getenv("MMDB_CHECKPOINT_VALIDATION") == "batch" {
+		add = batch.add
+	}
 	if state.Stream != nil {
 		if err := state.Stream.Rows(add); err != nil {
 			return err
@@ -119,6 +128,9 @@ func (w *Worker) checkBaselineRows(ctx context.Context, tx *sql.Tx, view gcs.Rec
 				return err
 			}
 		}
+	}
+	if err := batch.flush(); err != nil {
+		return err
 	}
 	if err := view.ValidateDecisions(ctx, view.Base+1, end, func(d gcs.RecoveryDecision) error {
 		material, _, err := prepare(d.Outcome.ID, d, &Metrics{})

@@ -34,6 +34,7 @@ type Probe struct {
 	ObserveAtomic           func(string)
 	RetentionAdmissionHeld  func() bool
 	RetentionPreparing      func() bool
+	PostRetention           func(bool)
 	AtomicAUTO              bool
 	Leader                  func() *gcs.Service
 	Origin                  gcs.Origin

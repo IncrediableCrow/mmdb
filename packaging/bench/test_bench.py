@@ -15,6 +15,32 @@ import reports
 
 
 class Bench(unittest.TestCase):
+    def test_retention_export(self):
+        def sample(n):
+            key='mmdb_transaction_stage_duration_seconds_'
+            suffix='{stage="checkpoint_validation"}'
+            return dict(cpu="cpu 0 0 0 1",service=infra.NA,disks_sectors={},free=0,tcp_retrans=0,
+                        runtime_rss_kib=0,metrics={key+"count"+suffix:n,key+"sum"+suffix:n/4,
+                        'mmdb_maintenance_events_total{reason="delta_reclose"}':n})
+        result=reports.counters([sample(1),sample(3)])
+        self.assertEqual(result['stages']['checkpoint_validation']['mean_ms'],250)
+        self.assertEqual(result['stages']['retention_soft_gate'],infra.NA)
+        self.assertEqual(result['deltas']['mmdb_maintenance_events_total{reason="delta_reclose"}'],2)
+        self.assertEqual(len(infra.PACKAGES['0.1.0-0.22.p13.el10']),64)
+
+    def test_retention_export(self):
+        def sample(n):
+            key='mmdb_transaction_stage_duration_seconds_'
+            suffix='{stage="checkpoint_validation"}'
+            return dict(cpu="cpu 0 0 0 1",service=infra.NA,disks_sectors={},free=0,tcp_retrans=0,
+                        runtime_rss_kib=0,metrics={key+"count"+suffix:n,key+"sum"+suffix:n/4,
+                        'mmdb_maintenance_events_total{reason="delta_reclose"}':n})
+        result=reports.counters([sample(1),sample(3)])
+        self.assertEqual(result['stages']['checkpoint_validation']['mean_ms'],250)
+        self.assertEqual(result['stages']['retention_soft_gate'],infra.NA)
+        self.assertEqual(result['deltas']['mmdb_maintenance_events_total{reason="delta_reclose"}'],2)
+        self.assertEqual(len(infra.PACKAGES['0.1.0-0.22.p13.el10']),64)
+
     def test_trace_fields(self):
         log=self.root/"runtime"
         log.write_text(json.dumps(dict(msg="backend_boundary",member=1,event=dict(
@@ -79,7 +105,8 @@ class Bench(unittest.TestCase):
     def test_packages(self):
         old,new=(infra.PACKAGES[f"0.1.0-0.{v}.p13.el10"] for v in (20,21))
         self.assertNotEqual(old,new)
-        self.assertIsNone(infra.PACKAGES.get("0.1.0-0.22.p13.el10"))
+        self.assertNotIn(infra.PACKAGES["0.1.0-0.22.p13.el10"],(old,new))
+        self.assertIsNone(infra.PACKAGES.get("0.1.0-0.23.p13.el10"))
         self.assertNotIn("MMDB_COMPLETION_WAKE",infra.profile("C"))
 
     def test_profile(self):

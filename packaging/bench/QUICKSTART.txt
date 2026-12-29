@@ -424,3 +424,12 @@ event_type, line и field_type указывают на причину и стр�
 или эффектов, AUTHORITATIVE_UNAVAILABLE означает недостаток свидетельств
 authority, VERIFICATION_FAILURE означает сбой самой проверки. Локальная
 проверка не доказывает согласованное решение отдельной транзакции.
+
+В версии 0.22 сравнивайте MMDB_CHECKPOINT_VALIDATION=row и batch,
+MMDB_RETENTION_RECHECK=off и event отдельно от MMDB_COMPLETION_WAKE.
+Для измерения обслуживания нужен локальный экспортёр на каждом voter
+до начала окна. Запишите preflight и inspect. Запустите sustained на
+каждом узле с общими --run-id и --start-at. После drain выполните verify
+и collect для этого run-id на всех узлах. Передайте три архива в report.
+В JSON сохранены дельты maintenance_events_total и интервалы checkpoint,
+retention и archive. Верхняя граница корзины не является точным перцентилем.

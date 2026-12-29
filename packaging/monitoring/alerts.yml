@@ -137,3 +137,8 @@ groups:
         expr: increase(mmdb_recovery_events_total{event="archive_build_failed"}[10m]) > 0
         annotations:
           summary: Ошибка построения производного индекса архива
+      - alert: RepeatedRecoveryLag
+        expr: increase(mmdb_maintenance_events_total{reason="ready_lag"}[5m]) > 5
+        for: 1m
+        annotations:
+          summary: Повторные входы в восстановление при отставании локального префикса

@@ -143,7 +143,8 @@ def counters(series):
             return NA
         return last[k]-first[k]
     stages={}
-    for s in ("admission","exact_snapshot","finalization","decide","origin_wal_window","completion_ipc","release","release_to_ack_ipc","grant_to_slot_exit","domain_hold"):
+    for s in ("admission","exact_snapshot","finalization","decide","origin_wal_window","completion_ipc","release","release_to_ack_ipc","grant_to_slot_exit","domain_hold",
+              "retention_soft_gate","retention_drain","checkpoint_capture","checkpoint_copy","checkpoint_validation","checkpoint_adopt","retirement","archive_build","archive_holder_ack","archive_activation","recovery_publish","retention_first_permission","retention_first_ack"):
         name='mmdb_transaction_stage_duration_seconds_'
         n=delta(name+'count{stage="'+s+'"}')
         total=delta(name+'sum{stage="'+s+'"}')

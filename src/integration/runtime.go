@@ -37,33 +37,35 @@ type packet struct {
 }
 
 type memberRuntime struct {
-	completionWake               chan struct{}
-	lastPublication, lastRelease uint64
-	releaseSchedule              releaseSchedule
-	completionReceipts           [2]completionReceipt
-	spec                         Member
-	node                         atomic.Pointer[gcs.Service]
-	archiveIndex                 atomic.Pointer[gcs.OutcomeArchiveIndex]
-	freshness                    atomic.Pointer[runtimeFreshness]
-	pgStopped                    atomic.Bool
-	pgOnline                     atomic.Bool
-	pgOwned                      bool // runtime отвечает за остановку PostgreSQL после успешной привязки
-	retentionAdmissionHeld       atomic.Uint32
-	retentionPreparationEnd      atomic.Pointer[time.Time]
-	autoRestore                  bool
-	fallback                     fallbackStatus
-	nextRestore                  time.Time
-	nextStart                    time.Time
-	archiveStartupRetry          bool
-	mu                           sync.Mutex
-	store                        *storage.Store
-	probe                        *adapter.Probe
-	closeProbe                   context.CancelFunc
-	probeDone                    <-chan error
-	controller                   *recovery.Controller
-	db                           *sql.DB
-	start                        time.Time
-	last                         recovery.Status
+	completionWake                    chan struct{}
+	lastPublication, lastRelease      uint64
+	releaseSchedule                   releaseSchedule
+	completionReceipts                [2]completionReceipt
+	spec                              Member
+	node                              atomic.Pointer[gcs.Service]
+	archiveIndex                      atomic.Pointer[gcs.OutcomeArchiveIndex]
+	freshness                         atomic.Pointer[runtimeFreshness]
+	pgStopped                         atomic.Bool
+	pgOnline                          atomic.Bool
+	pgOwned                           bool // runtime отвечает за остановку PostgreSQL после успешной привязки
+	retentionAdmissionHeld            atomic.Uint32
+	retentionPermission, retentionAck atomic.Pointer[time.Time]
+	retentionRecheck                  bool
+	retentionPreparationEnd           atomic.Pointer[time.Time]
+	autoRestore                       bool
+	fallback                          fallbackStatus
+	nextRestore                       time.Time
+	nextStart                         time.Time
+	archiveStartupRetry               bool
+	mu                                sync.Mutex
+	store                             *storage.Store
+	probe                             *adapter.Probe
+	closeProbe                        context.CancelFunc
+	probeDone                         <-chan error
+	controller                        *recovery.Controller
+	db                                *sql.DB
+	start                             time.Time
+	last                              recovery.Status
 }
 
 type cluster struct {
@@ -531,7 +533,16 @@ func (r *cluster) bindPostgresEpoch(m *memberRuntime) (remoteapply.Config, error
 		mode = ""
 	}
 	probe := &adapter.Probe{FinalizeMode: mode, FinalizeTurn: r.finalizeTurn, AdmissionMin: minimum, AdmissionCapacity: capacity, AdmissionPoll: poll, Logger: r.log, Metrics: r.metrics, Leader: r.leader, Origin: cfg.Origin, AtomicAUTO: atomicAUTO,
-		ObserveAtomic:          func(phase string) { r.archiveProcessCut(m, phase) },
+		ObserveAtomic: func(phase string) { r.archiveProcessCut(m, phase) },
+		PostRetention: func(ack bool) {
+			ptr, stage := &m.retentionPermission, "retention_first_permission"
+			if ack {
+				ptr, stage = &m.retentionAck, "retention_first_ack"
+			}
+			if start := ptr.Swap(nil); start != nil {
+				r.metrics.Observe(stage, time.Since(*start))
+			}
+		},
 		RetentionAdmissionHeld: func() bool { return m.retentionAdmissionHeld.Load() == retentionHardHold },
 		RetentionPreparing: func() bool {
 			end := m.retentionPreparationEnd.Load()
@@ -638,6 +649,20 @@ func Run(ctx context.Context, c Config) (result error) {
 	r := &cluster{metrics: observability.FromContext(ctx), managed: managed, executionTrial: execution, exactReadAuthority: stamp.Patch.ABI == 5, runtimeIncarnation: rand.Text(), ctx: ctx, stop: stop, c: c, init: installed, network: make(chan packet, 512), log: slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: level}))}
 	for _, spec := range c.peers() {
 		m := &memberRuntime{spec: spec}
+		switch os.Getenv("MMDB_CHECKPOINT_VALIDATION") {
+		case "", "row", "batch":
+		default:
+			stop()
+			return fmt.Errorf("неверный MMDB_CHECKPOINT_VALIDATION")
+		}
+		switch os.Getenv("MMDB_RETENTION_RECHECK") {
+		case "", "off":
+		case "event":
+			m.retentionRecheck = true
+		default:
+			stop()
+			return fmt.Errorf("неверный MMDB_RETENTION_RECHECK")
+		}
 		switch os.Getenv("MMDB_COMPLETION_WAKE") {
 		case "", "off":
 		case "event":
