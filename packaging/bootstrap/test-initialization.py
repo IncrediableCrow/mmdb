@@ -70,6 +70,7 @@ def main():
     parser.add_argument("--recovery", action="store_true", help="Потеря PGDATA после инициализации в отдельном fixture")
     parser.add_argument("--observability", action="store_true", help="Проверка локальных метрик на реальном кластере")
     parser.add_argument("--retention", action="store_true", help="Ограниченный ordinary workload до automatic retention")
+    parser.add_argument("--prestop-order", choices=["1,3,2"], help="Порядок трёх остановок перед восстановлением и заменой")
     parser.add_argument("--prestop", action="store_true", help="Конкурентные согласованные остановки и возврат")
     parser.add_argument("--prestop-recovery", action="store_true", help="S1 после согласованной остановки с сохранением прежнего PGDATA")
     parser.add_argument("--upgrade-prefix", type=Path, help="Действительный второй RPM prefix")
@@ -90,6 +91,8 @@ def main():
     args = parser.parse_args()
     if args.infrastructure_pki:
         assert args.native and args.existing_certs
+    if args.prestop_order:
+        assert args.prestop_recovery and args.recovery and args.replacement
     if args.prestop_recovery:
         assert args.prestop, "planned S1 требует pre-stop fixture"
     if args.replacement_unavailable or args.replacement_interrupt:
@@ -1384,10 +1387,21 @@ def main():
                         target, operation = compete([1,2,3])
                         print("P19 PASS",flush=True)
                     else:
-                        leader = admin(1,"status")["Leader"]
-                        target = leader if leader and leader not in selected else next(i for i in active_members if i not in selected)
+                        if args.prestop_order:
+                            target = int(args.prestop_order.split(",")[cycle])
+                        else:
+                            leader = admin(1,"status")["Leader"]
+                            target = leader if leader and leader not in selected else next(i for i in active_members if i not in selected)
                         code, value = stop_cli(target,"prepare-stop")
                         assert code == 0,value
+                        operation = value["operation_id"]
+                    if cycle == 0 and args.prestop_order and target != 1:
+                        assert stop_cli(target, "cancel-stop", operation)[0] == 0
+                        wait_reservation_clear(1)
+                        wait_all()
+                        target = 1
+                        code, value = stop_cli(target, "prepare-stop")
+                        assert code == 0, value
                         operation = value["operation_id"]
                     selected.append(target)
                     prior_generation = next(m["Recovery"]["Local"]["Generation"] for m in admin(target,"status")["Members"] if m["Member"]["id"]==target)

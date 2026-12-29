@@ -1,9 +1,28 @@
 #!/usr/bin/env python3
 """Проверки семантики read-only ожидания согласованного recovery."""
 import unittest
+import membership
+import subprocess
 from unittest.mock import patch
 from types import SimpleNamespace
 import managed_recovery as recovery
+
+
+class AllocationResponse(unittest.TestCase):
+    def test_exact_resume_without_replay(self):
+        for error in (RuntimeError("unknown_command_outcome"), subprocess.TimeoutExpired("secret", 30)):
+            with patch.object(membership, "local_admin", side_effect=[error, {"Lease": {"ID": "requested"}}]) as admin:
+                membership.allocate_replacement(None, 3, "requested", "endpoint", "fingerprint", 3)
+                self.assertEqual([c.args[1] for c in admin.call_args_list], ["replacement-allocate", "replacement-status"])
+
+    def test_unconfirmed_allocation(self):
+        for response, code in (({}, "lease_absent"), ({"Lease": {"ID": "secret"}}, "other_operation"),
+                               (RuntimeError("secret"), "status_unavailable")):
+            with patch.object(membership, "local_admin", side_effect=[RuntimeError("secret: insufficient_healthy_participants"), response]) as admin:
+                with self.assertRaisesRegex(RuntimeError, "insufficient_healthy_participants, " + code) as result:
+                    membership.allocate_replacement(None, 3, "requested", "endpoint", "fingerprint", 3)
+                self.assertNotIn("secret", str(result.exception))
+                self.assertEqual(admin.call_count, 2)
 
 
 class RecoveryWait(unittest.TestCase):

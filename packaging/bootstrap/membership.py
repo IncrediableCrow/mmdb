@@ -10,6 +10,7 @@ import pwd
 import secrets
 import socket
 import ssl
+import subprocess
 import time
 from initialize import Agent, CTL, PREFIX, command, digest, local_addresses, read, require, resolve, save, openssl
 
@@ -155,6 +156,34 @@ def local_admin(agent, action, *args, timeout=30):
     return json.loads(command(argv, timeout=timeout))
 
 
+def allocate_replacement(agent, target, op, endpoint, fingerprint, high):
+    # Не повторяем изменение после потери ответа. В диагностику попадают
+    # только известные коды и результат чтения, без аргументов и stderr.
+    try:
+        local_admin(agent, "replacement-allocate", target, op, endpoint, fingerprint, high)
+        return
+    except subprocess.TimeoutExpired:
+        cause = "timeout"
+    except (OSError, ValueError):
+        cause = "local_io_or_response"
+    except RuntimeError as err:
+        codes = ("insufficient_healthy_participants", "operation_pending",
+                 "maintenance_occupied", "recovery_dependency", "stale_generation",
+                 "temporary_unavailability", "stale_state", "unknown_command_outcome",
+                 "unknown_transaction_outcome", "invalid_identity")
+        words = set(re.findall(r"\w+", str(err)))
+        cause = next((code for code in codes if code in words), "unclassified")
+    try:
+        lease = replacement_state(agent).get("Lease")
+    except (RuntimeError, subprocess.TimeoutExpired, OSError, ValueError):
+        status = "status_unavailable"
+    else:
+        if lease and lease.get("ID") == op:
+            return
+        status = "other_operation" if lease else "lease_absent"
+    raise RuntimeError(f"не подтверждён результат allocation (replacement-allocate {cause}, {status}), повторите ту же команду")
+
+
 def replacement_state(agent):
     # Между applied remove и learner меняется epoch. Повторяем только
     # authoritative чтение, сохраняя согласованный operation identity.
@@ -239,11 +268,7 @@ def change(args):
         require(target and new not in [e.rsplit(":", 1)[0] for e in endpoints.values()], "неверный replacement target")
         high = membership.get("AllocationHighWater", 0)
         require(infrastructure or member == max([high, 3, *membership["Voters"], *(membership.get("Retired") or [])])+1, "candidate certificate не соответствует следующему allocation")
-        try:
-            local_admin(agent, "replacement-allocate", target, op, binding["Endpoint"], fingerprint, high)
-        except RuntimeError:
-            state = replacement_state(agent)
-            require(state.get("Lease") and state["Lease"]["ID"] == op, "не подтверждён результат allocation; повторите ту же команду")
+        allocate_replacement(agent, target, op, binding["Endpoint"], fingerprint, high)
     if infrastructure and member is None:
         assigned = replacement_state(agent)
         if assigned.get("Lease") and assigned["Lease"]["ID"] == op:
