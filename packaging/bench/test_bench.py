@@ -171,6 +171,62 @@ class Bench(unittest.TestCase):
         self.assertNotIn("fixed_ack_per_s",result["summary"])
         self.assertTrue(result["partial"])
 
+    def test_permission_export(self):
+        for kind in ("profile","preflight","inspect"):
+            for status in ("PASS","BLOCKED"):
+                for name in ("node.key","node_key_permissions"):
+                    evt=dict(event=kind,data={"checks":{name:status,"node.crt":"PASS"}})
+                    encoded=reports.export_record(evt,5)
+                    self.assertIn(name,evt["data"]["checks"])
+                    self.assertEqual(json.loads(encoded)["data"]["checks"],
+                                     {"node_key_permissions":status,"node.crt":"PASS"})
+        self.assertIn(b"nodeXkey",reports.export_record({"event":"result","nodeXkey":"x"},1))
+
+    def test_private_context(self):
+        for evt in [{"event":"profile","data":{"checks":x}} for x in (
+            {"node.key":None},{"node.key":"private"},{"node.key":["PASS"]},
+            {"node.key":"PASS","node_key_permissions":"PASS"},{"node_key_permissions":"KEY"},
+            {"node.key":"PASS","secret":"SECRET"})]+[
+            {"event":"result","data":{"checks":{"node.key":"PASS"}}},
+            {"event":"inspect","node.key":"PASS"},
+            {"event":"sample","data":{"field":"-----BEGIN PRIVATE KEY-----"}},
+            {"event":"preflight","data":{"checks":{"NODE.KEY":"PASS"}}}]:
+            with self.assertRaises(reports.CollectError):
+                reports.export_record(evt,1)
+
+    @unittest.skipUnless(shutil.which("zstd"),"нет zstd")
+    def test_collect_cli(self):
+        folder=self.dst/"again"/("a"*32)
+        folder.mkdir(parents=True)
+        for p in (self.dst,folder.parent):
+            p.chmod(0o700)
+        f=folder/"events.jsonl"
+        events=[dict(run="again",event="profile",data={"checks":{"node.key":"PASS"}}),
+                dict(run="again",event="intent",offset=1),dict(run="again",event="prepare_error")]
+        f.write_text("".join(json.dumps(e)+"\n" for e in events))
+        original=f.read_bytes()
+        for _ in range(2):
+            p=self.cli("collect","--run-id","again")
+            self.assertEqual(p.returncode,0,p.stdout)
+            self.assertIn(b"node_key_permissions",reports.unpack(Path(json.loads(p.stdout)["result"]["archive"])))
+            self.assertEqual(f.read_bytes(),original)
+        f.write_bytes(original+b'{"event":"sample","run":"again","payload":"DO_NOT_PRINT"}\n')
+        p=self.cli("collect","--run-id","again")
+        self.assertEqual(p.returncode,3)
+        self.assertNotIn(b"DO_NOT_PRINT",p.stdout+p.stderr)
+        self.assertEqual(json.loads(p.stdout)["result"],dict(reason="private",event_type="sample",line=4,field_type="restricted_field"))
+        f.write_bytes(b'{"run":"again","event":"sample","secret":"123","secret":false}\n')
+        self.assertRaises(reports.CollectError,list,reports.records(folder.parent))
+
+    def test_verification_scope(self):
+        a=dict(effects=[[1,1]],foreign=0,duplicates=0)
+        auth=dict(sequence=1,watermark=1,active=False,maintenance=False,pins=0,outstanding=0)
+        self.assertEqual(reports.verification({"1":a},auth),
+                         dict(local="PASS-local",cross_voter="CROSS_VOTER_PENDING",evidence="OBSERVED"))
+        self.assertEqual(reports.verification({"1":a},infra.NA)["evidence"],"AUTHORITATIVE_UNAVAILABLE")
+        self.assertEqual(reports.verification({"1":dict(a,foreign=1)},auth)["local"],"VERIFICATION_FAILURE")
+        self.assertEqual(reports.verification({"1":a,"2":dict(a,effects=[])},auth)["cross_voter"],"RECONCILIATION_MISMATCH")
+
     def test_archive_rejects_secret(self):
         job=self.root/("f"*32)
         job.mkdir()

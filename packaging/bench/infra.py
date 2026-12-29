@@ -233,7 +233,7 @@ def inspect(a,c):
             user=pwd.getpwnam("mmdb-preview")
             for f in ("ca.crt","node.crt","node.key"):
                 st=(d/f).lstat()
-                check(f,(st.st_uid,st.st_gid,st.st_mode&0o7777)==(user.pw_uid if f=="node.key" else 0,user.pw_gid,0o600 if f=="node.key" else 0o640))
+                check("node_key_permissions" if f=="node.key" else f,(st.st_uid,st.st_gid,st.st_mode&0o7777)==(user.pw_uid if f=="node.key" else 0,user.pw_gid,0o600 if f=="node.key" else 0o640))
             eku=command("openssl","x509","-in",d/"node.crt","-noout","-ext","extendedKeyUsage")
             for role in ("server","client"):
                 check(role,"TLS Web "+role.title()+" Authentication" in eku and command("openssl","verify","-CAfile",d/"ca.crt","-untrusted",d/"node.crt","-purpose","ssl"+role,"-verify_ip" if name==addr else "-verify_hostname",name,d/"node.crt"))

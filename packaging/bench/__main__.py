@@ -216,9 +216,11 @@ def main():
                 drained=infra.sample(c)
                 rows=loadgen.verify(a,c)
                 details=dict(rows=rows,authority=infra.authority(c,a.identity),snapshot=drained)
-                if len(rows)<3 or details["authority"]==infra.NA:
+                verdict=reports.verification(rows,details["authority"])
+                details.update(verdict)
+                if verdict["cross_voter"]=="CROSS_VOTER_PENDING" or verdict["evidence"]!="OBSERVED":
                     status="WARNING"
-                if any(v["foreign"] or v["duplicates"] for v in rows.values()):
+                if verdict["local"]!="PASS-local" or verdict["cross_voter"]=="RECONCILIATION_MISMATCH":
                     status="FAIL"
             elif action=="compare":
                 details=reports.compare(a.inputs,out)
@@ -235,6 +237,12 @@ def main():
             details=dict(reason=type(exc).__name__)
             if isinstance(exc,ValueError) and str(exc) in ("seed","late","start","occupied","profile","filesystem","scratch","node","duplicate","service","run","size","sha256","tar","zstd"):
                 details["condition"]=str(exc)
+            if action=="collect":
+                details=dict(reason=details.get("condition","archive_io"),event_type="unknown",line=0,field_type="archive")
+                if isinstance(exc,reports.CollectError):
+                    details.update(exc.details)
+            if action=="verify":
+                details["local"]="VERIFICATION_FAILURE"
             if isinstance(exc,loadgen.PrepError):
                 details.update(exc.details)
             if action in ("run","smoke"):

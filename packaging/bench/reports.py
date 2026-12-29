@@ -13,30 +13,81 @@ from infra import NA, stats
 LIMIT=256<<20
 
 
-def records(root):
+EVENTS={"drain","phase","intent","prepare_error","preparation","ready","seed_observed","attempt","seed","sample","reserved","profile","inspect","preflight","verify","storage","network","connect","window","finish","result"}
+PRIVATE=re.compile(rb'-----BEGIN |"(?:password|passwd|passfile|secret|sql|payload|private_key|node\.key|token|dsn)"\s*:',re.I)
+
+
+class CollectError(ValueError):
+    def __init__(self,reason,event,line,field):
+        super().__init__(reason)
+        self.details=dict(reason=reason,event_type=event,line=line,field_type=field)
+
+
+def unique_pairs(items):
+    result={}
+    for k,v in items:
+        if k in result:
+            raise ValueError("duplicate")
+        result[k]=v
+    return result
+
+
+def entries(root):
     for p in sorted(root.glob("*/events.jsonl")):
         if p.is_symlink() or p.parent.is_symlink() or not re.fullmatch("[a-f0-9]{32}",p.parent.name):
             continue
         with p.open("rb") as f:
-            for line in f:
-                if line.endswith(b"\n"):
-                    item=json.loads(line)
-                    if item.get("event") not in {"drain","phase","intent","prepare_error","preparation","ready","seed_observed","attempt","seed","sample","reserved","profile","inspect","preflight","verify","storage","network","connect","window","finish","result"} or item.get("run")!=root.name:
-                        raise ValueError("record")
-                    yield item
+            for number,line in enumerate(f,1):
+                if not line.endswith(b"\n"):
+                    continue
+                try:
+                    item=json.loads(line,object_pairs_hook=unique_pairs)
+                except (ValueError,RecursionError):
+                    raise CollectError("invalid_json","unknown",number,"record") from None
+                event=item.get("event") if isinstance(item,dict) else None
+                if not isinstance(event,str) or event not in EVENTS:
+                    raise CollectError("invalid_event","unknown",number,"record")
+                if item.get("run")!=root.name:
+                    raise CollectError("run_mismatch",event,number,"run")
+                yield number,item
+
+
+def records(root):
+    for _,item in entries(root):
+        yield item
+
+
+def export_record(r,number):
+    event=r["event"]
+    data=r.get("data")
+    checks=data.get("checks") if isinstance(data,dict) else None
+    if event in ("inspect","preflight","profile") and isinstance(checks,dict):
+        keys=[k for k in ("node.key","node_key_permissions") if k in checks]
+        if len(keys)>1:
+            raise CollectError("conflicting_fields",event,number,"key_permissions")
+        if keys:
+            if checks[keys[0]] not in ("PASS","BLOCKED"):
+                raise CollectError("invalid_status",event,number,"key_permissions")
+            normalized=checks.copy()
+            normalized["node_key_permissions"]=normalized.pop(keys[0])
+            r=dict(r,data=dict(data,checks=normalized))
+    try:
+        body=json.dumps(r,separators=(",",":"),allow_nan=False).encode()+b"\n"
+    except (ValueError,RecursionError):
+        raise CollectError("invalid_json",event,number,"record") from None
+    if PRIVATE.search(body):
+        raise CollectError("private",event,number,"pem" if b"-----BEGIN " in body.upper() else "restricted_field")
+    return body
 
 
 def pack(root,dest):
     data=bytearray()
-    for r in records(root):
-        body=json.dumps(r,separators=(",",":"),allow_nan=False).encode()+b"\n"
-        if re.search(rb'-----BEGIN |"(?:password|passwd|passfile|secret|sql|payload|private_key|node.key|token|dsn)"\s*:',body,re.I):
-            raise ValueError("private")
-        data.extend(body)
+    for number,r in entries(root):
+        data.extend(export_record(r,number))
         if len(data)>LIMIT:
-            raise ValueError("size")
-    if not data or len(data)>LIMIT:
-        raise ValueError("size")
+            raise CollectError("size",r["event"],number,"record")
+    if not data:
+        raise CollectError("empty","unknown",0,"archive")
     digest=hashlib.sha256(data).hexdigest()
     with dest.open("xb") as out:
         proc=subprocess.Popen(["zstd","-q","-c"],stdin=subprocess.PIPE,stdout=out)
@@ -163,13 +214,24 @@ def reconcile(events,kind):
                 "execution_domains_in_use","finalization_slot_occupied","maintenance_active",
                 "recovery_pins","pending_decisions","immutable_pending","release_lag_positions","release_position")}
     states=[x["data"]["authority"] for x in events if x["event"]=="verify" and x["data"]["authority"]!=NA]
-    pending=any(s.get("active") or s.get("maintenance") or s.get("pins") or s.get("sequence")!=s.get("watermark") for s in states)
+    pending=any(s.get("outstanding",0) not in (0,NA) or s.get("active") or s.get("maintenance") or s.get("pins") or s.get("sequence")!=s.get("watermark") for s in states)
     pending=pending or any(v not in (0,NA) for row in drain.values() for k,v in row.items() if k!="release_position")
     if len({s["watermark"] for s in states if "watermark" in s})>1:
         pending=True
     return dict(pending=pending,drain=drain,unknown=unknown,expected_rows=len(expected),matches_ack=matches,errors=errors,
                 scope="THREE_SQL_VIEWS" if len(matches)==3 else "PARTIAL",authoritative="PARTIAL",
                 outcome_lookup=[e["data"]["authority"] for e in events if e["event"]=="verify"])
+
+
+def verification(rows,authority):
+    failed=not rows or any(v["foreign"] or v["duplicates"] for v in rows.values())
+    different=len({tuple(sorted(map(tuple,v["effects"]))) for v in rows.values()})>1
+    unavailable=not isinstance(authority,dict) or not {"sequence","watermark","active","maintenance","pins","outstanding"}<=authority.keys() or authority["outstanding"]==NA
+    pending=not unavailable and (authority["sequence"]!=authority["watermark"] or any(
+        authority[k] for k in ("active","maintenance","pins","outstanding")))
+    cross="RECONCILIATION_MISMATCH" if different else "CROSS_VOTER_PENDING" if len(rows)<3 else "VIEWS_EQUAL"
+    return dict(local="VERIFICATION_FAILURE" if failed else "PASS-local",cross_voter=cross,
+                evidence="AUTHORITATIVE_UNAVAILABLE" if unavailable else "PENDING" if pending else "OBSERVED")
 
 
 def preparation(events):
@@ -271,6 +333,10 @@ def aggregate(events):
     unavailable=any(v==NA for v in checks["outcome_lookup"]) or any(
         NA in item.values() for item in checks["drain"].values())
     caution=incomplete or checks["scope"]=="PARTIAL" or checks["unknown"] or checks["pending"] or unavailable
+    checks["verification"]=("VERIFICATION_FAILURE" if checks["errors"] else
+        "CROSS_VOTER_PENDING" if checks["scope"]=="PARTIAL" else
+        "RECONCILIATION_MISMATCH" if False in checks["matches_ack"].values() else
+        "AUTHORITATIVE_UNAVAILABLE" if unavailable else "PENDING" if checks["pending"] or checks["unknown"] else "MATCH")
     perf["assessment"]="WARNING" if caution else "PASS"
     if checks["errors"] or (False in checks["matches_ack"].values() and checks["scope"]!="PARTIAL"):
         perf["assessment"]="FAIL"
