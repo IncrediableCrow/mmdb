@@ -540,15 +540,31 @@ func TestAuthorizedReplacementOfCurrentLeader(t *testing.T) {
 	health := []gcs.Readiness{a.CurrentReadiness[1], a.CurrentReadiness[2]}
 	r := gcs.TransactionRequest{Operation: gcs.AuthorizeReplacement, Origin: txOrigin(2), Lifecycle: &gcs.LifecycleRequest{ID: "replace-leader", ReplacementTarget: txOrigin(1), NewMember: 4, Health: health}}
 	transact(c, 2, "authorize-current-leader", r, "")
-	a, err = c.nodes[1].InspectAdmission(c.ctx)
+	// Transact подтверждает применение на инициаторе 2. InspectAdmission читает
+	// локальное состояние, поэтому сначала получаем согласованный индекс у него.
+	a, err = c.nodes[2].InspectAdmission(c.ctx)
 	if err != nil || a.Lifecycle.Maintenance == nil {
-		t.Fatal(err)
+		t.Fatalf("инициатор не подтвердил разрешение замены: lease=%+v err=%v", a.Lifecycle.Maintenance, err)
 	}
-	lease := a.Lifecycle.Maintenance
-	q := gcs.ReplacementRequest{ID: lease.ID, NewMember: 4, Expected: lease.Target, Authorization: lease.Index, Phase: gcs.RemoveVoter}
+	lease := *a.Lifecycle.Maintenance
+	if lease.Index == 0 || lease.ID != r.Lifecycle.ID || lease.Target != r.Lifecycle.ReplacementTarget || lease.NewMember != r.Lifecycle.NewMember {
+		t.Fatalf("неверная привязка замены: %+v", lease)
+	}
 	c.until(all, func() bool {
-		return c.nodes[2].Status().Applied >= lease.Index && c.nodes[3].Status().Applied >= lease.Index
+		for _, member := range all {
+			if c.nodes[member].Status().Applied < lease.Index {
+				return false
+			}
+		}
+		return true
 	})
+	for _, member := range all {
+		status, err := c.nodes[member].InspectAdmission(c.ctx)
+		if err != nil || status.Lifecycle.Maintenance == nil || *status.Lifecycle.Maintenance != lease {
+			t.Fatalf("узел %d после применения %d: lease=%+v ожидалось=%+v err=%v", member, lease.Index, status.Lifecycle.Maintenance, lease, err)
+		}
+	}
+	q := gcs.ReplacementRequest{ID: lease.ID, NewMember: 4, Expected: lease.Target, Authorization: lease.Index, Phase: gcs.RemoveVoter}
 	if err := c.nodes[1].ProposeReplacement(c.ctx, q, health); err == nil {
 		t.Fatal("допущено удаление себя")
 	}
